@@ -24,8 +24,10 @@ server is in here to surprise a customer's network.
   (an existing name is refused), and a failed transfer removes only its own temporary file.
 - **Windows Firewall:** a per-user app can't add a firewall rule itself. Turning on the first
   server offers one Windows prompt for a short-lived helper that adds allow rules for VibeServe's
-  own ports, for your local subnet only, and removes them again when the servers stop or the app
-  closes. Say no and the servers still run; other devices may just be blocked. The app itself never
+  own ports, for your local subnet only and on Private networks only, and removes them again when
+  the servers stop or the app closes. Say no and the servers still run; other devices may just be
+  blocked. While no Private network is active (a Public network such as a cafe's Wi-Fi), the
+  servers listen on this PC only, unless a firewall rule of your own lets their ports in. The app itself never
   runs elevated.
 - Its settings live in `%APPDATA%\com.tedkj.vibeserve`. The daily syslog files, when you turn
   them on, go to `%LOCALAPPDATA%\com.tedkj.vibeserve\syslog` or a folder you pick.
