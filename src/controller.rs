@@ -12,7 +12,7 @@
 use crate::activity::{Entry, Kind, Log, LOG_CAP, Report};
 use crate::check::{Dot, Fetched, Local, Release, Rows};
 use crate::export::Locale;
-use crate::firewall::{Purpose, Rule, Status};
+use crate::firewall::{FwRead, Need, Purpose, Rule, Status, need_of, ports_for};
 use crate::gate::{Gate, GateSession};
 use crate::helper::{Launch, Reply, Request, Want};
 use crate::host::Paths;
@@ -224,9 +224,6 @@ impl Srv {
         }
     }
 }
-
-/// The firewall's state as read: its status and every rule, or why it could not be read.
-type FwRead = Result<(Status, Vec<Rule>), String>;
 
 /// RL7-1: the one source of truth for whether VibeServe is open beyond this PC, shared with the
 /// workers that bind. Under one lock: the firewall read the window holds and every socket bound
@@ -592,22 +589,6 @@ struct Fw {
     remove_blocks: bool,
     epoch: u64,
     stale_done: bool,
-}
-
-/// What a server needs of the firewall.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Need {
-    /// Loopback: nobody else can reach it anyway.
-    Nothing,
-    Reading,
-    ReadFailed(String),
-    Off,
-    BlockAll,
-    /// A rule of the user's already lets it in.
-    Covered,
-    /// No Private network is active: VibeServe's rule would not apply (SEC-Serve-1).
-    Public,
-    Rule,
 }
 
 struct Syslog {
@@ -2808,44 +2789,6 @@ impl App {
 enum Gate1 {
     Go,
     Wait(&'static str),
-}
-
-/// The (TCP?, port) pairs a server of `k` listens on.
-fn ports_for(k: Kind, port: Option<u16>, udp: bool, tcp: bool) -> Vec<(bool, u16)> {
-    let Some(p) = port else { return Vec::new() };
-    match k {
-        Kind::Tftp => vec![(false, p)],
-        Kind::Http => vec![(true, p)],
-        Kind::Syslog => [(false, udp), (true, tcp)].into_iter().filter(|(_, on)| *on).map(|(t, _)| (t, p)).collect(),
-    }
-}
-
-/// What a server beyond this PC on `ports` needs of the firewall, on `read`.
-fn need_of(read: Option<&FwRead>, exe: &Path, ports: &[(bool, u16)]) -> Need {
-    match read {
-        None => Need::Reading,
-        Some(Err(e)) => Need::ReadFailed(e.clone()),
-        Some(Ok((st, rules))) => {
-            // SEC-Serve-1: VibeServe shares on Private networks only, so there a rule of the
-            // user's for Private is enough; with no Private network no rule would apply.
-            let private = st.active & crate::firewall::PRIVATE != 0;
-            let profiles = if private { crate::firewall::PRIVATE } else { st.active };
-            let covered = st.enabled && !st.block_all && !ports.is_empty() && ports.iter().all(|(tcp, p)| crate::firewall::allowed_already(rules, exe, *p, if *tcp { 6 } else { 17 }, profiles));
-            if !private && !covered {
-                // RIN1-3: then the servers listen on this PC only (`PC_ONLY`), whatever the
-                // firewall's state, a rule left by a crash or Windows' own prompt.
-                Need::Public
-            } else if !st.enabled {
-                Need::Off
-            } else if st.block_all {
-                Need::BlockAll
-            } else if covered {
-                Need::Covered
-            } else {
-                Need::Rule
-            }
-        }
-    }
 }
 
 /// Why a server could not listen, in words, with the port's owner when it is in use.

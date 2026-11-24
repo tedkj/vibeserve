@@ -4,13 +4,17 @@
 # release key, then uploads the list and its .minisig to https://getvibeware.com/releases/.
 #
 #   release-list.ps1 -Uninstaller <uninstall.exe from a test install of this version's setup>
-#       [-Exe <bundled exe>] [-Version <x.y.z[-pre]>] [-List <json>] [-Key <minisign secret key>]
+#       [-Exe <bundled exe>] [-Cli <bundled VibeServe-cli.exe>] [-Version <x.y.z[-pre]>] [-List <json>]
+#       [-Key <minisign secret key>]
+# Three files per version: the exe, the uninstaller and the command line (VibeServe-cli.exe, from
+# this release on; the app compares it only where its version's entry names it).
 #
 # A version already in the list keeps its hashes: a published release never changes, so other
 # files for it are refused (bump the version instead).
 param(
     [string]$Exe = "",
     [Parameter(Mandatory = $true)][string]$Uninstaller,
+    [string]$Cli = "",
     [string]$Version = "",
     [string]$List = "",
     [string]$Key = "<the release key>"
@@ -19,6 +23,7 @@ $ErrorActionPreference = "Stop"
 $root = Resolve-Path "$PSScriptRoot\.."
 $app = "VibeServe"
 if ($Exe -eq "") { $Exe = "$root\target\release\bundle\$app.exe" }
+if ($Cli -eq "") { $Cli = "$root\target\release\bundle\$app-cli.exe" }
 if ($List -eq "") { $List = "$PSScriptRoot\releases\vibeserve.json" }
 if ($Version -eq "") {
     $Version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
@@ -71,7 +76,7 @@ function Sha256([string]$path) {
     try { $h = [Security.Cryptography.SHA256]::Create().ComputeHash($s) } finally { $s.Dispose() }
     return (($h | ForEach-Object { $_.ToString("x2") }) -join "")
 }
-$files = [ordered]@{ "$app.exe" = (Sha256 $Exe); "uninstall.exe" = (Sha256 $Uninstaller) }
+$files = [ordered]@{ "$app.exe" = (Sha256 $Exe); "uninstall.exe" = (Sha256 $Uninstaller); "$app-cli.exe" = (Sha256 $Cli) }
 
 # version -> (file name -> hash), as the list has it now.
 $releases = @{}

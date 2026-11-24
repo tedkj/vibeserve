@@ -17,6 +17,13 @@ doctest = false
 name = "vibeserve"
 path = "src/main.rs"
 
+# VibeServe-cli.exe, the command line for scripts and AI agents: a console program beside the
+# window's exe that reads what the window left (its settings, the firewall, the root folder, the
+# syslog files) and never serves (src/cli.rs). tests/pe.rs checks it is the one other bin.
+[[bin]]
+name = "vibeserve-cli"
+path = "src/bin/vibeserve-cli.rs"
+
 [features]
 # Startup hooks for measurements and live checks (VIBESERVE_DEV_*). Never in a shipped build.
 dev-hooks = []
@@ -76,6 +83,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    # The command line's shared files (src/cli_core.rs, cli_guard.rs): Windows' table of this
+    # logon session's connections (NetUseEnum, local, no packet), and files made and renamed
+    # inside a folder held open (NtCreateFile, NtSetInformationFile).
+    "Win32_NetworkManagement_NetManagement",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
 ] }
 
 [build-dependencies]

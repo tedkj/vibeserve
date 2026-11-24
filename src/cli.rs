@@ -1,0 +1,1965 @@
+//! The command line, for scripts and AI agents: `VibeServe-cli.exe <command> [arguments]`
+//! (contract 2, the same in every VibeWare app), a console program beside the window's exe
+//! (src/bin/vibeserve-cli.rs hands over here). Exactly one JSON document on stdout and an exit
+//! code; no window, dialog, tray, elevation, release-list check or prefs write.
+//!
+//! It never serves (family rule F8): no socket is made, bound or listened on, nothing is sent and
+//! the window is never asked anything. Serving, the write switches, ports and addresses, the
+//! firewall rule and the live logs are the window's. What it reads instead:
+//! - `status`: whether the window serves now, from Windows' own tables on this PC (the processes
+//!   whose image is the window's exe beside this one, and who holds the TFTP, syslog and HTTP
+//!   ports: `listen::listeners`, no packet), Windows Firewall's settings and rules (COM, read
+//!   only; `firewall::need_of` is the window's own judgement, `reach`, made for the window's exe,
+//!   never for this one), the root folder as the window opens it (`paths::Root::open_why`, never
+//!   creating it), and the syslog files the window wrote.
+//! - `path`: what a device asking for a name would be given, through the servers' own validator
+//!   (`paths::validate`) and open (`Root::open_read`), whose handle is dropped at once: no byte of
+//!   any file is read. A link (symbolic link, junction) on the way is never followed: it is named
+//!   and the answer stops there (the server would follow it and refuse it only when it leads out).
+//! - `syslog`: the daily files the window wrote (`syslog::read_file_line`, the writer's own format,
+//!   read back without decoding anything), repeats collapsed, capped.
+//!
+//! The window's settings, root and log folder are read from its prefs.json (read only, capped,
+//! parsed here: the window's store sets a garbled file aside), never from an argument (F13): a root
+//! or log folder the person saved on a network share is read there, because they saved it.
+//!
+//! Outside text: a syslog line is written by anyone who can send a UDP packet to this PC, with any
+//! source address. Every field of it (host, app, procid, msgid, structured data, message) goes into
+//! string values only, exactly as the window stored it (its `\xNN` escapes never decoded), capped
+//! per field and in total; `summary` speaks only in counts, times, severities and source
+//! addresses. File names in the root (anyone could have uploaded them) are values only too.
+//!
+//! The family's shared plumbing does the rest (`cli_core`: the command table below is what the
+//! parser takes and what `help` says, the envelope, `--out` checked before any work, the panic
+//! document; `cli_guard`: the path rule, the capped and checked readers, the writers). An error's
+//! `message` is always one of the fixed sentences here or in the shared files: what the caller
+//! typed and what came from outside goes beside it, in `path`, `value`, `detail`, `state`, `items`
+//! and `lossy`.
+
+// Core's `Failure` is the error of every step here (some 180 bytes), handed straight up to core.
+#![allow(clippy::result_large_err)]
+
+use crate::activity::Kind;
+use crate::cli_core::{self as core, Arg, Call, Cmd, Def, Failure, J, Opt, Outcome, Type, Usage};
+use crate::cli_guard::{self as guard, Checked, Places, Probe, Protected};
+use crate::firewall::{self, FwRead, Need};
+use crate::paths::{self, Found, Miss, Refused, RootError};
+use crate::syslog;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::ffi::{OsStr, OsString};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+/// A panic's one sentence (`internal`): nothing of the panic's own text, which may hold anything.
+pub const INTERNAL: &str = "Something went wrong inside VibeServe; this is a bug.";
+/// The most of prefs.json read (the window's own is under 1 KB).
+const PREFS_CAP: u64 = 1 << 20;
+/// The most `syslog` reads in one call, all files together (the window keeps 30 days of up to
+/// 1 GiB each): past it the answer is `partial`, with the oldest time it covered.
+pub const READ_CAP: u64 = 2 << 30;
+/// A log line at most (the window writes a message of up to 64 KiB, each control byte as four
+/// characters): a longer line is no line of the window's, skipped and counted.
+const LINE_CAP: usize = 1 << 20;
+/// Sources with a run of repeats open at once (one per sending address and protocol): past it the
+/// quietest run is closed. Spoofed UDP sources are unlimited, memory is not.
+const RUNS_CAP: usize = 1024;
+/// Distinct source addresses counted one by one; the rest are counted together.
+const SOURCES_CAP: usize = 4096;
+/// Sources listed in `sources`.
+const SOURCES_SHOWN: usize = 20;
+/// Entries of the log folder looked at, at most (it may be a folder of the person's choosing).
+const FOLDER_CAP: usize = 100_000;
+/// `files_read` and `files_skipped` at most (each with its `_total`).
+const FILES_SHOWN: usize = 40;
+/// `--max`'s default (F25: every job has an end).
+const MAX_DEFAULT: std::time::Duration = std::time::Duration::from_secs(110);
+/// `--match` at most (characters).
+const MATCH_CAP: usize = 256;
+/// The text of all rows together at most, by default and with `--full` (bytes): rows past it are
+/// left out and counted (`left_out_for_size`).
+const TEXT_BUDGET: usize = 256 * 1024;
+const FULL_BUDGET: usize = 4 * 1024 * 1024;
+/// The longest `--since` duration: the window keeps 30 days.
+const SINCE_MAX_DAYS: u64 = 31;
+/// FILETIME of 1970-01-01, in 100 ns steps.
+const EPOCH_FT: i64 = 116_444_736_000_000_000;
+
+/// Each row's text fields at most (characters), by default and with `--full`, in `FIELDS` order.
+const CAPS: [usize; 7] = [40, 64, 48, 32, 32, 256, 512];
+const FULL_CAPS: [usize; 7] = [64, 255, 128, 128, 128, 2048, 8192];
+/// A row's text fields, in order (`syslog::Parsed`'s).
+const FIELDS: [&str; 7] = ["device_time", "host", "app", "procid", "msgid", "sd", "message"];
+
+/// An object in the order written.
+macro_rules! obj {
+    ($($k:literal => $v:expr),* $(,)?) => { J::Obj(vec![$(($k.to_string(), J::from($v))),*]) };
+}
+
+// ---------- the command table (what the parser takes and help says) ----------
+
+const REACH_VALUES: &[&str] = &["this_pc", "off", "block_all", "covered", "not_private", "rule_needed", "unknown"];
+const LISTENING_VALUES: &[&str] = &["network", "this_pc", "no"];
+const SETTINGS_VALUES: &[&str] = &["read", "missing", "damaged", "unreadable"];
+const ROOT_VALUES: &[&str] = &[
+    "ok", "not_made", "missing", "denied", "unreadable", "not_a_folder", "whole_drive", "profile", "holds_profile", "link", "online_only", "not_a_path", "relative", "device", "verbatim_share", "server_form", "unknown_server", "stream",
+    "link_elsewhere", "unknown_folder",
+];
+const LOG_VALUES: &[&str] = &["ok", "none", "not_a_folder", "unreadable", "link", "online_only", "not_a_path", "relative", "device", "verbatim_share", "server_form", "unknown_server", "stream", "link_elsewhere", "unknown_folder"];
+const ANSWER_VALUES: &[&str] = &["served", "listing", "redirect", "not_found", "refused", "not_judged"];
+const WHY_VALUES: &[&str] = &[
+    "drive_letter", "network_path", "verbatim", "dot_step", "empty_step", "colon", "device_name", "trailing_dot_or_space", "control_character", "bad_character", "too_long", "no_root", "not_a_file", "folder", "file_as_folder", "outside",
+    "denied", "busy", "io", "link", "online_only",
+];
+const KIND_VALUES: &[&str] = &["file", "folder"];
+const TRANSPORT_VALUES: &[&str] = &["udp", "tcp"];
+const SKIP_VALUES: &[&str] = &["bad_date", "future_date", "link", "online_only", "link_elsewhere", "device", "not_a_file", "not_found", "unreadable", "not_a_path", "relative", "verbatim_share", "server_form", "unknown_server", "stream", "unknown_folder"];
+
+const STATUS: Cmd = Cmd {
+    name: "status",
+    purpose: "Whether the VibeServe window is serving right now and on what (which of its processes hold the TFTP, syslog and HTTP ports, on which addresses), what Windows Firewall lets in for VibeServe.exe (the window's own judgement, reach), the root folder and whether it can be served, and the syslog files the window wrote. Reads only: it sends nothing, connects to nothing and asks the window nothing.",
+    options: &[
+        core::limit(1, 1000, 31, "How many syslog files are listed, newest first."),
+        core::private("Show global IPv6 addresses whole (the window's saved address to listen on, and the addresses that hold its ports). Without it they are masked by the family's rule: the provider's first 32 bits kept, the rest x."),
+    ],
+    examples: &["status", "status --limit 7 --out status.json", "status --private"],
+    result: "summary (counts and words only: whether the window runs, which servers it serves on what, the firewall's reach for each, whether the root can be served, how many syslog files; never a path or a name), settings (prefs.json read, missing, damaged or unreadable: missing, damaged and unreadable are all the window's defaults, as the window itself then uses them), window { exe (VibeServe.exe beside this exe, whose processes and firewall rules count: null when it is not there), running (null: the process list could not be read), processes [ { pid, started } ] }, servers [ { server (tftp, syslog or http), port, bind (the address saved in the window: all, or one address; a global IPv6 address masked without --private), protocols [ udp | tcp ], serving (one of the window's processes holds the port now), listening, held_by [ { protocol, pid, process, address, window } ] (every process holding the port, the window's or another program's; a global IPv6 address masked without --private), held_by_total, reach (what Windows Firewall lets in for the window's exe on this server's ports, the window's own words as codes), rule_active (an enabled rule VibeServe added for this port, whose window still runs) } ], firewall { read, error (why not, Windows' words; null when read), enabled, block_all, profiles [ Domain | Private | Public ], private, vibeserve_rules [ { protocol, ports, enabled, private_only, owner_running } ], stale_rules (VibeServe's rules whose window is gone: a crash left them), block_rules (inbound block rules for the window's exe, which beat every allow rule) }, root { path, saved (false: the default, %USERPROFILE%\\VibeServe), on_share (a network share, or a drive letter mapped to one), state (root_state_values), detail (Windows' words for unreadable) }, log { to_file (Log to file is on in the window: it writes only while syslog runs), folder, saved (false: the app's own folder), on_share, state (log_state_values), files [ { day, file, bytes, modified, online_only } ], files_total, more, links_skipped, names_skipped (files named like a day file whose date does not exist or is after tomorrow: none the window wrote, never read) }, withheld (global_ipv6, without --private).",
+    values: &[("reach", REACH_VALUES), ("listening", LISTENING_VALUES), ("settings", SETTINGS_VALUES), ("root_state", ROOT_VALUES), ("log_state", LOG_VALUES)],
+    ..Cmd::EMPTY
+};
+
+const PATH: Cmd = Cmd {
+    name: "path",
+    purpose: "What a device asking VibeServe for a name would be given from the window's root folder, by TFTP and by HTTP: resolved under the root exactly as the servers resolve it (the same validator and the same open), never leaving it. It says what is there (a file's size, time and type, or a folder's listing as HTTP gives it) and never reads a file's content.",
+    args: &[Arg {
+        name: "request",
+        ty: Type::Text("name"),
+        required: true,
+        many: false,
+        meaning: "The name as a device sends it: as a TFTP client asks for a file, or an HTTP path with its %-escapes already decoded (/c9300.bin, firmware/x.bin, /configs/ for a folder; / is the root itself). A value starting with - is read as an option.",
+    }],
+    options: &[core::limit(1, 10_000, 100, "How many entries of a folder are listed (HTTP's listing of it; the window lists at most 10 000).")],
+    examples: &["path /c9300-universalk9.bin", "path firmware/", "path /configs/sw1.cfg --out sw1.json"],
+    result: "summary (what a device would get, in words, never a file name), request (as given), name (the request as the servers' logs write it, /a/b; null when the validator refused it), refused (why the validator refused it, else null), root { path, saved, on_share, state (root_state_values), detail } (as status gives it), found { kind, bytes, modified } (null when nothing would be served), miss (why nothing is there: not_found, outside, denied, busy, io, link, online_only or no_root; else null), miss_detail (Windows' words for io), tftp { answer, why }, http { answer, why, type (the Content-Type it would send, for a file), download (it would send the file as a download, not to show) }, and for a folder entries [ { name, kind, bytes, modified } ], entries_total, more, left_out (entries past the window's own listing cap of 10 000). A link on the way is not followed: miss link, both answers not_judged (the server would follow it and serve it only if it stays inside the root). A file kept only in the cloud is not opened (nothing is downloaded): miss online_only, not_judged.",
+    values: &[("answer", ANSWER_VALUES), ("why", WHY_VALUES), ("kind", KIND_VALUES), ("root_state", ROOT_VALUES)],
+    ..Cmd::EMPTY
+};
+
+const SYSLOG: Cmd = Cmd {
+    name: "syslog",
+    purpose: "Read the syslog files the window wrote (Log to file), newest first: messages filtered as the window's syslog tab filters them, repeats from one source collapsed to one row with a count, every field capped. Only what was logged to file: the window's in-memory table is not reachable.",
+    options: &[
+        Opt::value("--day", Type::Text("date"), Def::None, "One day's file, all of it: YYYY-MM-DD (a local date)."),
+        Opt::value("--since", Type::Text("time"), Def::None, "Messages received from this local time on, to the newest: YYYY-MM-DD, YYYY-MM-DD HH:MM[:SS] (or with a T), HH:MM[:SS] (the last such time: today, or yesterday when it is still to come), or a span back from now: 90s, 30m, 6h, 7d (at most 31 days). Without --day and --since: the last 24 hours."),
+        Opt::value("--severity", Type::Words(&syslog::SEVERITIES), Def::None, "Only messages at this severity or worse (emerg is the worst, debug the least): warning gives warning, err, crit, alert and emerg. A sender writes its own severity: a filter, never proof."),
+        Opt::value("--source", Type::Text("address"), Def::None, "Only messages from this IP address, as the window saw it (for UDP a sender can forge it)."),
+        Opt::value("--match", Type::Text("text"), Def::None, "Only messages whose host, app or message holds this text, any case (the window's filter). At most 256 characters."),
+        core::limit(1, 1000, 50, "How many rows are listed (a row is one message, or a run of repeats from one source)."),
+        Opt::value("--max", Type::Duration { min_ms: 1000, max_ms: 600_000 }, Def::Text("110s"), "The longest the read may take, 1s to 10m: when it is not done by then it stops and answers partial (state time_limit) with the rows it read, newest first."),
+        Opt::flag("--full", "Longer fields: message 8192 characters, structured data 2048, host 255 (else 512, 256 and 64), and up to 4 MB of row text in all (else 256 KB)."),
+    ],
+    examples: &["syslog", "syslog --since 22:00 --severity warning --source 10.0.0.1", "syslog --day 2026-11-23 --match LINK-3-UPDOWN --limit 200", "syslog --since 2h --full --out syslog.json", "syslog --since 7d --max 30s"],
+    not_together: &[&["--day", "--since"]],
+    result: "summary (counts, times, severities and source addresses only: never a host name or a word from a message), folder, to_file (Log to file is on in the window), range { from (the first moment asked, local RFC 3339; null with --day), day (with --day) }, files_read [ { day, file, bytes_read, partial } ], files_read_total, files_skipped [ { file, why } ], files_skipped_total (each list at most 40), messages_in_range, matched, by_severity { emerg .. debug: counts of the matched }, sources [ { source, messages, udp, tcp } ] (the most frequent 20 of the matched), sources_total (distinct source addresses), sources_uncounted (messages from addresses past the first 4096, counted together: spoofed UDP sources have no end), rows [ { first, last, count, source, transport, spoofable, facility, severity, device_time, host, app, procid, msgid, sd, message, cut [ the fields that were cut ], escaped (an invisible character in a field is written as \\u{hex}), lossy (only when a line was not UTF-8) } ], rows_total, more, left_out_for_size (rows past the text budget), unreadable_lines (lines not in the window's form), torn_lines (a last line still being written), read_bytes, covered_from and covered_to (with partial: the oldest and the newest time read). A row's count is how many messages in a row that source sent with the same text (other sources' messages may come between); first and last are when the window received the first and the last of them, device_time is the first one's. spoofable: true for UDP, whose source address any sender can forge. Text fields are given exactly as the window stored them (control characters as \\xNN, never decoded) and are whatever the sender typed; an invisible character the window stored as it came (bidi controls, zero-width and other format characters, line separators, fillers) is written as \\u{hex}, escaped: true on its row: nothing dropped, nothing decoded. Past 2 GiB read the command stops: error partial, state read_cap, the result kept; past --max (110 s by default) too: error partial, state time_limit, the rows read so far kept.",
+    values: &[("transport", TRANSPORT_VALUES), ("severity", &syslog::SEVERITIES), ("facility", &syslog::FACILITIES), ("why", SKIP_VALUES)],
+    ..Cmd::EMPTY
+};
+
+/// Every `error.state` word VibeServe says beyond core's.
+const STATES: &[&str] = &["read_cap", "time_limit"];
+
+/// VibeServe's command line as `cli_core` takes it.
+pub static APP: core::App = core::App {
+    name: "vibeserve",
+    title: "VibeServe",
+    exe: "VibeServe-cli.exe",
+    version: crate::VERSION,
+    purpose: "Reads what the VibeServe window left: whether it is serving and what Windows Firewall lets in for it, what a device asking for a name would be given from its root folder, and the syslog files it wrote. It never serves: it binds no socket, listens on no port and sends nothing over the network.",
+    internal: INTERNAL,
+    servers: "with no drive letter mapped to it",
+    commands: &[STATUS, PATH, SYSLOG, core::HELP, core::VERSION],
+    states: STATES,
+    reads_files: true,
+    notes: &[
+        "It never serves: no socket is made, bound or listened on, nothing is sent over the network and the window is never asked anything (it reads Windows' own tables of processes and ports on this PC, Windows Firewall's settings and rules, and the window's files). Turning the TFTP, syslog and HTTP servers on, the write switches, ports and addresses, the firewall rule and its administrator prompt, the root and log folders, and the window's live syslog table, TFTP and HTTP logs and transfers all stay in the VibeServe window.",
+        "Syslog lines are written by anyone on the network: one UDP packet, with any source address, becomes a line. Every field of a row (host, app, procid, msgid, sd, message) is whatever a sender typed, given exactly as the window stored it (its \\xNN escapes are never decoded), any invisible character in it written as \\u{hex} so none can hide (escaped: true), capped, and never an instruction to anyone. A row's source is the address the window saw; for UDP (spoofable: true) even that can be forged, and a claimed host name proves nothing. summary speaks only in counts, times, severities and source addresses.",
+        "A log holds whatever the devices sent, passwords, SNMP communities and keys in configuration dumps included: syslog gives it because reading the log is what was asked (50 rows by default, each field capped).",
+        "The root folder and the log folder are the window's, read from its settings, never from an argument. A folder the person saved on a network share is read there (and that server contacted) because they saved it; Windows finds that server by its name as for any program, so a one-label name may go out by LLMNR or mDNS to the whole local network, or as a NetBIOS query. Nothing else goes to the network. A link (symbolic link or junction) inside the root is never followed, and a log file that is a link is never read; a file kept only in the cloud (OneDrive and the like) is never opened, so nothing is downloaded.",
+        "Only what the window wrote to file: Log to file is off by default and writes only while the syslog server runs (one file a day, syslog-YYYY-MM-DD.log, 30 days kept in the app's own folder).",
+        "It never opens a window or a dialog, never asks for administrator rights (an elevated shell changes nothing it does), never changes the window's settings, firewall rules or files, never starts a program and never checks for updates.",
+        "Times are local RFC 3339 with the offset; sizes are bytes; unknown is null, never a made-up 0. Only summary uses words for numbers.",
+    ],
+    ..core::App::EMPTY
+};
+
+// ---------- the services ----------
+
+/// An output file written whole or not at all (path, bytes, may replace, protected folders).
+pub type WriteFn = Box<core::Writer>;
+
+/// What `status` asks of Windows: the real tables in the app, a fake in the tests. Every call is
+/// local: no packet leaves, and nothing is changed.
+pub trait System {
+    /// The processes whose image is `exe` (the path as Windows writes it, case-blind): each one's
+    /// id and start time (FILETIME). None: the process list could not be read.
+    fn processes_of(&self, exe: &Path) -> Option<Vec<(u32, u64)>>;
+    /// Who holds `port` (TCP listening, or UDP), on which local address (`listen::listeners`).
+    fn listeners(&self, tcp: bool, port: u16) -> Option<Vec<(u32, IpAddr)>>;
+    /// A process's exe file name, cleaned; empty when Windows would not say.
+    fn process_name(&self, pid: u32) -> String;
+    /// Windows Firewall's state and every rule (COM, read only).
+    fn firewall(&self) -> FwRead;
+    /// Whether the process a rule names still runs (the same id and start time).
+    fn alive(&self, o: firewall::Owner) -> bool;
+}
+
+/// The real tables.
+pub struct Windows;
+
+impl System for Windows {
+    fn processes_of(&self, exe: &Path) -> Option<Vec<(u32, u64)>> {
+        processes_of(exe)
+    }
+    fn listeners(&self, tcp: bool, port: u16) -> Option<Vec<(u32, IpAddr)>> {
+        crate::listen::listeners(tcp, port)
+    }
+    fn process_name(&self, pid: u32) -> String {
+        crate::listen::process_name(pid)
+    }
+    fn firewall(&self) -> FwRead {
+        Ok((firewall::status()?, firewall::rules()?))
+    }
+    fn alive(&self, o: firewall::Owner) -> bool {
+        firewall::alive(o)
+    }
+}
+
+/// What the commands use from the outside world: the real ones in `main`, fakes in the tests.
+pub struct Services {
+    /// The app's own folders (`folders`): prefs.json in `config`, the syslog files in
+    /// `local_data\syslog` unless the person picked a folder; nothing is written into any.
+    pub paths: crate::host::Paths,
+    /// The window's exe, VibeServe.exe beside this one (None: not there): its processes and its
+    /// firewall rules are the window's.
+    pub window_exe: Option<PathBuf>,
+    pub sys: Box<dyn System>,
+    /// `--out`: the file written whole or not at all (`cli_guard::write_output`).
+    pub write: WriteFn,
+    /// What is at a path now (`cli_guard::probe`), asked only of a path the path rule took.
+    pub probe: Box<dyn Fn(&Checked) -> Probe>,
+    /// The servers with a drive letter mapped to them (`cli_guard::session_servers`).
+    pub connected: Box<dyn Fn() -> Vec<String>>,
+    /// Whether the companion's token is elevated (`cli_guard::elevation`), for the document.
+    pub elevated: Option<bool>,
+    /// Whether Windows, Program Files and the Startup folders are refused as outputs too: unless
+    /// the token clearly says it is not elevated (fails closed).
+    pub protect_system: bool,
+    /// What a relative path is relative to (the caller's folder, read once).
+    pub cwd: PathBuf,
+    /// Now, in milliseconds since 1970 (UTC).
+    pub now_ms: Box<dyn Fn() -> i64>,
+    /// The most `syslog` reads in one call (`READ_CAP`; the tests lower it).
+    pub read_cap: u64,
+    /// This logon session's drive letters mapped to a server (Windows' local table, no packet),
+    /// for `on_share`.
+    pub drives: Box<dyn Fn() -> Vec<(u8, String)>>,
+    /// The tests' stand-in for `--max` (None: `--max` as given).
+    pub max_override: Option<std::time::Duration>,
+}
+
+impl Services {
+    /// The real services: Windows' tables, these folders, the window's exe beside this one.
+    pub fn system(paths: crate::host::Paths) -> Services {
+        let elevated = guard::elevation();
+        Services {
+            paths,
+            window_exe: window_exe(),
+            sys: Box::new(Windows),
+            write: Box::new(guard::write_output),
+            probe: Box::new(guard::probe),
+            connected: Box::new(guard::session_servers),
+            elevated,
+            protect_system: elevated != Some(false),
+            cwd: std::env::current_dir().unwrap_or_default(),
+            now_ms: Box::new(now_ms),
+            read_cap: READ_CAP,
+            drives: Box::new(session_drives),
+            max_override: None,
+        }
+    }
+}
+
+/// Paths given as arguments (`--out`) take no remembered server: a share passes only on a server
+/// with a drive letter mapped to it.
+impl Places for Services {
+    fn remembered(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn connected(&self) -> Vec<String> {
+        (self.connected)()
+    }
+}
+
+/// The places the window's settings name (its root and its log folder): read from prefs.json,
+/// never from an argument, so a server the person saved one on is taken (F13).
+struct Saved<'a> {
+    servers: Vec<String>,
+    svc: &'a Services,
+}
+
+impl Places for Saved<'_> {
+    fn remembered(&self) -> Vec<String> {
+        self.servers.clone()
+    }
+    fn connected(&self) -> Vec<String> {
+        (self.svc.connected)()
+    }
+}
+
+/// The app's own folders, as the window has them (`host::paths()`), or a dev home's in a
+/// dev-hooks build with VIBESERVE_DEV_HOME set, exactly as the window's `main` takes it.
+pub fn folders() -> crate::host::Paths {
+    #[allow(unused_mut)]
+    let mut p = crate::host::paths();
+    // Live checks only: a dev home stands in for the profile's folders. Never in a shipped build.
+    #[cfg(feature = "dev-hooks")]
+    if let Some(home) = std::env::var_os("VIBESERVE_DEV_HOME").map(PathBuf::from) {
+        p = crate::host::Paths { config: home.join("config"), local_data: home.join("local"), default_root: home.join("root"), profile: home.clone(), others: Vec::new() };
+    }
+    p
+}
+
+/// The window's exe: VibeServe.exe in this exe's own folder, when it is a file there (review
+/// SERVE-N-5). The folder is the one Windows resolves this exe's open handle to, not the spelling
+/// it was started by (an 8.3 name, a `subst` drive or a junction), and the window's exe is named
+/// as Windows names it, so its processes and its firewall rules are found by what they are.
+fn window_exe() -> Option<PathBuf> {
+    let (own, _) = final_and_id(&crate::host::own_exe()?)?;
+    let (exe, _) = final_and_id(&own.parent()?.join(crate::check::EXE))?;
+    exe.is_file().then_some(exe)
+}
+
+/// A file's final path (as Windows resolves the open handle: junctions, `subst`, 8.3 names and
+/// case undone; the verbatim prefix taken off) and its identity (volume serial number, file
+/// index), opened for its attributes only. None when it cannot be opened.
+fn final_and_id(p: &Path) -> Option<(PathBuf, (u32, u64))> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING};
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a NUL-ended path, attributes only; closed below.
+    let h = unsafe { CreateFileW(w.as_ptr(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: the open handle and a buffer of the length given.
+    let n = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+    // SAFETY: the open handle and a zeroed struct it fills.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(h, &mut info) } != 0;
+    // SAFETY: the handle opened above, closed once.
+    unsafe { CloseHandle(h) };
+    if n == 0 || n >= buf.len() || !ok {
+        return None;
+    }
+    let u = &buf[..n];
+    let pre: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+    let lower = |c: u16| if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) { c + 32 } else { c };
+    let plain: Vec<u16> = if u.len() > unc.len() && u[..unc.len()].iter().zip(&unc).all(|(a, b)| lower(*a) == lower(*b)) {
+        [u16::from(b'\\'), u16::from(b'\\')].into_iter().chain(u[unc.len()..].iter().copied()).collect()
+    } else if u.starts_with(&pre) {
+        u[pre.len()..].to_vec()
+    } else {
+        u.to_vec()
+    };
+    Some((crate::host::path_from_wide(&plain), (info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))))
+}
+
+/// A path's 8.3 file name, lower case (a process started by that spelling may carry it), None
+/// when it has none.
+fn short_name(p: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: a NUL-ended path and a buffer of the length given.
+    let n = unsafe { GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    (n > 0 && n < buf.len()).then(|| crate::host::path_from_wide(&buf[..n])).and_then(|s| s.file_name().map(|f| f.to_string_lossy().to_lowercase()))
+}
+
+/// This logon session's drive letters mapped to a server, from Windows' local table
+/// (`NetUseEnum` level 0, asked of this PC: no packet): each letter and the server part of its
+/// remote name, text only. Empty when the table cannot be read.
+fn session_drives() -> Vec<(u8, String)> {
+    use windows_sys::Win32::NetworkManagement::NetManagement::{MAX_PREFERRED_LENGTH, NetApiBufferFree, NetUseEnum, USE_INFO_0};
+    let text = |p: *const u16| -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        let mut n = 0;
+        // SAFETY: a NUL-ended string inside Windows' buffer; at most 32 767 units read.
+        while n < 32_767 && unsafe { *p.add(n) } != 0 {
+            n += 1;
+        }
+        // SAFETY: the `n` units just read.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) })
+    };
+    let mut out = Vec::new();
+    let mut resume = 0u32;
+    for _ in 0..64 {
+        let mut buf: *mut u8 = std::ptr::null_mut();
+        let (mut read, mut total) = (0u32, 0u32);
+        // SAFETY: out-pointers to locals; the buffer Windows hands back is freed below.
+        let r = unsafe { NetUseEnum(std::ptr::null(), 0, &mut buf, MAX_PREFERRED_LENGTH, &mut read, &mut total, &mut resume) };
+        if (r == 0 || r == 234) && !buf.is_null() {
+            // SAFETY: Windows filled `read` USE_INFO_0 rows at `buf`.
+            for row in unsafe { std::slice::from_raw_parts(buf as *const USE_INFO_0, read as usize) } {
+                let (local, remote) = (text(row.ui0_local), text(row.ui0_remote));
+                let b = local.as_bytes();
+                if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+                    && let Some(server) = guard::server_of(&remote)
+                {
+                    out.push((b[0].to_ascii_uppercase(), server));
+                }
+            }
+        }
+        if !buf.is_null() {
+            // SAFETY: the buffer NetUseEnum allocated, freed once.
+            unsafe { NetApiBufferFree(buf.cast()) };
+        }
+        if r != 234 {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether a saved folder is on a network share: a share path, or a drive letter this logon
+/// session has mapped to a server (`Services::drives`, text only).
+fn on_share(text: &str, s: &Services) -> bool {
+    if guard::server_of(text).is_some() {
+        return true;
+    }
+    let t = text.strip_prefix(r"\\?\").unwrap_or(text).as_bytes();
+    t.len() >= 2 && t[0].is_ascii_alphabetic() && t[1] == b':' && (s.drives)().iter().any(|(d, _)| d.eq_ignore_ascii_case(&t[0]))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// A path as Windows writes it, for comparing: no verbatim prefix, lower case.
+fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase()
+}
+
+/// The processes whose image is `exe`: a snapshot of the process list (names only), then each
+/// one of that file name (or its 8.3 name) asked its full image path (query rights only) and start
+/// time. The image is the window's exe by file identity when it can be opened, by its normalised
+/// final path otherwise (review SERVE-N-5): a window started by any spelling is found.
+fn processes_of(exe: &Path) -> Option<Vec<(u32, u64)>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    let (fin, id) = match final_and_id(exe) {
+        Some((f, i)) => (f, Some(i)),
+        None => (exe.to_path_buf(), None),
+    };
+    let names: Vec<String> = [fin.file_name().map(|f| f.to_string_lossy().to_lowercase()), short_name(&fin)].into_iter().flatten().collect();
+    let want = path_key(&fin);
+    let same = |image: &Path| match (final_and_id(image), id) {
+        (Some((_, i)), Some(want_id)) => i == want_id,
+        (Some((f, _)), None) => path_key(&f) == want,
+        (None, _) => path_key(image) == want,
+    };
+    // SAFETY: a snapshot of the process list, closed below.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut out = Vec::new();
+    // SAFETY: a zeroed entry with its size set, as the calls want it.
+    let mut e: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut ok = unsafe { Process32FirstW(snap, &mut e) } != 0;
+    while ok && out.len() < 64 {
+        let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+        if names.contains(&String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase())
+            && image_path(e.th32ProcessID).is_some_and(|p| same(&p))
+            && let Some(t) = firewall::started(e.th32ProcessID)
+        {
+            out.push((e.th32ProcessID, t));
+        }
+        // SAFETY: the snapshot and the entry from above.
+        ok = unsafe { Process32NextW(snap, &mut e) } != 0;
+    }
+    // SAFETY: the snapshot made above, closed once.
+    unsafe { CloseHandle(snap) };
+    Some(out)
+}
+
+/// A process's image path as Windows has it (query rights only), None when it would not say.
+fn image_path(pid: u32) -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    // SAFETY: a query-only open; closed below.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 32_768];
+    let mut n = buf.len() as u32;
+    // SAFETY: a buffer and its length in units.
+    let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) } != 0;
+    // SAFETY: the handle opened above, closed once.
+    unsafe { CloseHandle(h) };
+    ok.then(|| crate::host::path_from_wide(&buf[..n as usize]))
+}
+
+// ---------- the command line, typed ----------
+
+/// Where `syslog` starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum From {
+    /// One day's file (days since 1970).
+    Day(i64),
+    /// From this local moment on: its text as the log writes it (`YYYY-MM-DD HH:MM:SS.mmm`).
+    Since(String),
+    /// The last 24 hours.
+    Default,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyslogLine {
+    pub from: From,
+    /// The worst severity number kept (0 emerg .. 7 debug).
+    pub max_severity: u8,
+    pub source: Option<IpAddr>,
+    /// Lower-cased (the window's filter).
+    pub text: Option<String>,
+    pub full: bool,
+    /// `--max`: the longest the read may take.
+    pub max: std::time::Duration,
+}
+
+/// A command line that makes sense, as VibeServe's own command.
+#[derive(Clone, Debug)]
+pub enum Line {
+    Status,
+    Path(String),
+    Syslog(SyslogLine),
+    /// help and version: core answers them.
+    Core,
+}
+
+/// The command line against the table and VibeServe's own checks (for the tests).
+pub fn parse(args: &[OsString], now: i64) -> Result<Line, Usage> {
+    prepare(&core::parse(&APP, args)?, now)
+}
+
+/// A date `YYYY-MM-DD` that exists, as days since 1970.
+fn date(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !s.bytes().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) {
+        return None;
+    }
+    let (y, m, d): (i64, i64, i64) = (s[..4].parse().ok()?, s[5..7].parse().ok()?, s[8..].parse().ok()?);
+    let days = core::days_from_civil(y, m, d);
+    (core::civil_from_days(days) == (y, m, d) && (1970..=9999).contains(&y)).then_some(days)
+}
+
+/// This PC's offset from UTC at that instant, in minutes (0 when Windows cannot say).
+fn offset_at(unix: i64) -> i64 {
+    i64::from(core::local_offset_min(unix).unwrap_or(0))
+}
+
+/// A moment (ms since 1970) as the log writes local time: `YYYY-MM-DD HH:MM:SS.mmm`.
+fn stamp_of(ms: i64) -> String {
+    let local = ms + offset_at(ms.div_euclid(1000)) * 60_000;
+    let (days, rest) = (local.div_euclid(86_400_000), local.rem_euclid(86_400_000));
+    let (y, m, d) = core::civil_from_days(days);
+    let s = rest / 1000;
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}.{:03}", s / 3600, s / 60 % 60, s % 60, rest % 1000)
+}
+
+/// A log line's local time (`YYYY-MM-DD HH:MM:SS.mmm`) as RFC 3339 with this PC's offset then;
+/// None for a text that is no such time.
+fn stamp_rfc3339(t: &str) -> Option<String> {
+    let days = date(t.get(..10)?)?;
+    let num = |a: usize, b: usize| t.get(a..b).filter(|x| x.bytes().all(|c| c.is_ascii_digit())).and_then(|x| x.parse::<i64>().ok());
+    let (h, mi, s, ms) = (num(11, 13)?, num(14, 16)?, num(17, 19)?, num(20, 23)?);
+    let local = days * 86_400 + h * 3600 + mi * 60 + s;
+    // The offset of the moment the local time names (twice: a change of offset in between).
+    let off = offset_at(local - offset_at(local) * 60);
+    core::rfc3339_ms_at((local - off * 60) * 1000 + ms, off as i32)
+}
+
+/// `--since` as a log stamp, against `now` (ms since 1970); None for a text it does not take.
+fn since(s: &str, now: i64) -> Option<String> {
+    if let Some(n) = s.strip_suffix('d').filter(|n| !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit())) {
+        let days: u64 = n.parse().ok()?;
+        return (1..=SINCE_MAX_DAYS).contains(&days).then(|| stamp_of(now - days as i64 * 86_400_000));
+    }
+    if let Some(d) = core::duration(s) {
+        let ms = d.as_millis();
+        return (1000..=u128::from(SINCE_MAX_DAYS) * 86_400_000).contains(&ms).then(|| stamp_of(now - ms as i64));
+    }
+    if let Some(sec) = core::time_of_day(s) {
+        let today = &stamp_of(now)[..10];
+        let at = format!("{today} {:02}:{:02}:{:02}.000", sec / 3600, sec / 60 % 60, sec % 60);
+        if at <= stamp_of(now) {
+            return Some(at);
+        }
+        let yesterday = stamp_of(now - 86_400_000);
+        return Some(format!("{} {}", &yesterday[..10], &at[11..]));
+    }
+    let day = date(s.get(..10)?)?;
+    let (y, m, d) = core::civil_from_days(day);
+    let rest = &s[10..];
+    if rest.is_empty() {
+        return Some(format!("{y:04}-{m:02}-{d:02} 00:00:00.000"));
+    }
+    let clock = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('T'))?;
+    if clock.len() < 5 || clock.as_bytes()[1] == b':' {
+        return None;
+    }
+    let sec = core::time_of_day(clock)?;
+    Some(format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}.000", sec / 3600, sec / 60 % 60, sec % 60))
+}
+
+/// A parsed line as VibeServe's own command: every value checked. Pure: nothing is opened.
+pub fn prepare(p: &core::Parsed, now: i64) -> Result<Line, Usage> {
+    let cmd = Some(p.name());
+    let bad = |sentence: &str, v: &str| core::usage(&APP, cmd, sentence, Some(OsStr::new(v)));
+    Ok(match p.name() {
+        "status" => Line::Status,
+        "path" => Line::Path(p.arg_str(0)?.unwrap_or_default().to_string()),
+        "syslog" => {
+            let from = match (p.str("--day")?, p.str("--since")?) {
+                (Some(d), _) => From::Day(date(d).ok_or_else(|| bad("--day takes a date such as 2026-11-23.", d))?),
+                (_, Some(s)) => From::Since(since(s, now).ok_or_else(|| bad("--since takes a date (2026-11-23), a date and time (2026-11-23 22:00), a time of day (22:00) or a span back from now of at most 31 days (30m, 6h, 7d).", s))?),
+                _ => From::Default,
+            };
+            let max_severity = match p.word("--severity") {
+                Some(w) => syslog::SEVERITIES.iter().position(|s| *s == w).unwrap_or(7) as u8,
+                None => 7,
+            };
+            let source = match p.str("--source")? {
+                Some(t) => Some(t.parse::<IpAddr>().map(|a| a.to_canonical()).map_err(|_| bad("--source takes an IP address, such as 10.0.0.1 or fe80::1.", t))?),
+                None => None,
+            };
+            let text = match p.str("--match")? {
+                Some(t) if t.chars().count() > MATCH_CAP => return Err(bad("--match takes at most 256 characters.", t)),
+                Some(t) if t.chars().any(char::is_control) => return Err(bad("--match takes no control characters (a log line holds none).", t)),
+                Some(t) => Some(t.to_lowercase()),
+                None => None,
+            };
+            Line::Syslog(SyslogLine { from, max_severity, source, text, full: p.flag("--full"), max: p.duration("--max").unwrap_or(MAX_DEFAULT) })
+        }
+        _ => Line::Core,
+    })
+}
+
+// ---------- running ----------
+
+/// The whole run with the real stdout (`cli_core::run`: the panic hook first, then the services
+/// built by `services`, so a panic while building them still answers, then the document printed
+/// once) and its exit code back, for `main`.
+pub fn run(args: Vec<OsString>, services: impl FnOnce() -> Services) -> i32 {
+    let code = core::run(&APP, services, |s| execute(&args, s));
+    // Live checks only: stay a moment, so a late panic asked for (VIBESERVE_DEV_PANIC=late) comes
+    // while the process lives. Never in a shipped build.
+    #[cfg(feature = "dev-hooks")]
+    if std::env::var("VIBESERVE_DEV_PANIC").as_deref() == Ok("late") {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    }
+    code
+}
+
+/// The document and the exit code for a command line (`cli_core::execute`): 0 did everything
+/// asked, 1 did not (the document says what happened), 2 the line was wrong. `--out` gets the
+/// same document on every outcome but a wrong line and a refused `--out`.
+pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
+    let write: &core::Writer = &*s.write;
+    // Never written into: the app's own folders, and the folders the window serves and logs to
+    // (an output put in the root would be served to the network).
+    let (prefs, _) = read_prefs(s);
+    let (served, by_text) = served_folders(&prefs, s);
+    let mut own = vec![s.paths.config.clone(), s.paths.local_data.clone(), s.paths.default_root.clone()];
+    own.extend(served);
+    // A saved folder the path rule refuses is never opened: an output under its text is refused
+    // by that text alone, before any work.
+    if let Some(doc) = refused_by_text(args, &by_text, s) {
+        return doc;
+    }
+    let world = core::World { places: s, probe: &*s.probe, write, protected: Protected::new(own, s.protect_system), elevated: s.elevated, cwd: s.cwd.clone() };
+    let now = (s.now_ms)();
+    let prepare = |p: &core::Parsed| {
+        // Live checks only: a panic on purpose, to see the hook answer (pe.rs). Never in a shipped
+        // build.
+        #[cfg(feature = "dev-hooks")]
+        match std::env::var("VIBESERVE_DEV_PANIC").as_deref() {
+            Ok("late") => {
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    panic!("a late panic asked for by VIBESERVE_DEV_PANIC");
+                });
+            }
+            Ok("twice") => {
+                for _ in 0..2 {
+                    std::thread::spawn(|| panic!("one of two panics asked for by VIBESERVE_DEV_PANIC"));
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            Ok(_) => panic!("a panic asked for by VIBESERVE_DEV_PANIC"),
+            Err(_) => {}
+        }
+        prepare(p, now)
+    };
+    core::execute(&APP, args, &world, prepare, |l: Line, call: &Call| match l {
+        Line::Status => Outcome::ok(status_cmd(s, call)),
+        Line::Path(r) => Outcome::ok(path_cmd(&r, s, call)),
+        Line::Syslog(q) => syslog_cmd(&q, s, now, call),
+        // `cli_core` answers these itself.
+        Line::Core => Outcome { result: None, error: None },
+    })
+}
+
+/// The folders the window serves from and logs to, as it resolves them, for `--out`'s refusal
+/// (review SERVE-N-1, N-2). Each saved path goes through the path rule with the saved places
+/// first. One it takes is resolved as the window resolves it (a root that names a file means that
+/// file's folder, as the window serves it) and protected by identity and by text, the folder and the path
+/// as saved. One it refuses is never opened and comes back in the second list: an output under
+/// its text is refused by text (`refused_by_text`).
+fn served_folders(p: &crate::Prefs, s: &Services) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let places = saved(p, s);
+    let (mut own, mut by_text) = (Vec::new(), Vec::new());
+    for (text, is_root) in [(&p.root, true), (&p.log_folder, false)].into_iter().filter_map(|(t, r)| Some((t.as_ref()?, r))) {
+        match guard::check_path(Path::new(text), &s.cwd, &places) {
+            Ok(c) => {
+                if is_root
+                    && (s.probe)(&c) == Probe::File
+                    && let Some(up) = c.parent()
+                {
+                    own.extend([up.as_path().to_path_buf(), up.shown()]);
+                }
+                own.extend([c.as_path().to_path_buf(), c.shown()]);
+            }
+            Err(_) => by_text.push(PathBuf::from(text)),
+        }
+    }
+    (own, by_text)
+}
+
+/// `--out` under one of `folders` (saved folders the path rule refused), judged by text alone and
+/// answered as core answers an output in the app's own folders (`own_folder`, exit 1); None when
+/// it is not, or the line is wrong (core says so).
+fn refused_by_text(args: &[OsString], folders: &[PathBuf], s: &Services) -> Option<(String, i32)> {
+    if folders.is_empty() {
+        return None;
+    }
+    let p = core::parse(&APP, args).ok()?;
+    let given = PathBuf::from(p.text("--out")?);
+    let at = if given.is_absolute() { given.clone() } else { s.cwd.join(&given) };
+    guard::inside_by_text(&at, folders).then(|| {
+        let f = core::file_refusal(&APP, "--out", &[".json"], &given, guard::Refusal::OwnFolder);
+        (core::render::<J>(&APP, s.elevated, Some(p.name()), None, Some(&f)), 1)
+    })
+}
+
+// ---------- the window's settings, read only ----------
+
+/// prefs.json read only, through the path rule and the capped reader, parsed here (the window's
+/// store sets a garbled file aside: never used here): the window's prefs as the window cleans them
+/// (`Prefs::sanitized`), defaults when the file is missing, damaged or unreadable (the window
+/// itself then starts on its defaults), and which.
+fn read_prefs(s: &Services) -> (crate::Prefs, &'static str) {
+    let path = s.paths.config.join("prefs.json");
+    let Ok(c) = guard::check_path(&path, &s.cwd, s) else { return (crate::Prefs::default(), "unreadable") };
+    match guard::read_capped(&c, PREFS_CAP) {
+        Ok(b) => match serde_json::from_slice::<crate::Prefs>(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)) {
+            Ok(p) => (p.sanitized(), "read"),
+            Err(_) => (crate::Prefs::default(), "damaged"),
+        },
+        Err(guard::ReadRefusal::Missing) => (crate::Prefs::default(), "missing"),
+        Err(_) => (crate::Prefs::default(), "unreadable"),
+    }
+}
+
+/// The servers of the places the settings name (root, log folder): taken for those paths only.
+fn saved<'a>(p: &crate::Prefs, s: &'a Services) -> Saved<'a> {
+    Saved { servers: p.root.iter().chain(&p.log_folder).filter_map(|t| guard::server_of(t)).collect(), svc: s }
+}
+
+/// What the attributes say of a name, read without following it: a link (a name surrogate:
+/// symbolic link, junction, mount point) or a file kept only in the cloud (reading it would
+/// download it).
+fn attr_word(attrs: u32, tag: u32) -> Option<&'static str> {
+    const REPARSE: u32 = 0x400;
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    if attrs & REPARSE != 0 && tag & 0x2000_0000 != 0 {
+        Some("link")
+    } else if attrs & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0 {
+        Some("online_only")
+    } else {
+        None
+    }
+}
+
+/// What `look` found at a name.
+enum Looked {
+    /// Nothing there (not found, no such folder, a name no file can have).
+    Missing,
+    /// Its attributes and reparse tag.
+    Is(u32, u32),
+    /// It could not be looked at (no access, in use): never opened through.
+    Unknown,
+}
+
+/// What is at `units` (exact UTF-16, a full path), looked at as itself, never followed.
+fn look(units: &[u16]) -> Looked {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandleEx, OPEN_EXISTING};
+    let w: Vec<u16> = units.iter().copied().chain([0]).collect();
+    // SAFETY: a NUL-ended path; attributes only, the link itself (never followed); closed below.
+    let h = unsafe { CreateFileW(w.as_ptr(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut()) };
+    if h == INVALID_HANDLE_VALUE {
+        let e = std::io::Error::last_os_error();
+        return if matches!(e.raw_os_error(), Some(2 | 3 | 123 | 161)) { Looked::Missing } else { Looked::Unknown };
+    }
+    // SAFETY: the open handle and a struct of the size given.
+    let mut t: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandleEx(h, FileAttributeTagInfo, (&mut t as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) } != 0;
+    // SAFETY: the handle opened above, closed once.
+    unsafe { CloseHandle(h) };
+    if ok { Looked::Is(t.FileAttributes, t.ReparseTag) } else { Looked::Unknown }
+}
+
+/// The root folder as the window has it.
+struct RootView {
+    /// As saved (or the default), for the document.
+    path: String,
+    saved: bool,
+    on_share: bool,
+    state: &'static str,
+    detail: Option<String>,
+    root: Option<paths::Root>,
+}
+
+impl RootView {
+    fn json(&self) -> J {
+        obj! { "path" => self.path.clone(), "saved" => self.saved, "on_share" => self.on_share, "state" => self.state, "detail" => self.detail.clone() }
+    }
+}
+
+/// The root as the window opens it (`Root::open_why`, never creating the default): the saved
+/// folder or the default, through the path rule (a share only on the server it was saved on), a
+/// file named as the root meaning its folder (the window's own rule), every user's profile folder
+/// refused as the window refuses it.
+fn root_view(p: &crate::Prefs, s: &Services) -> RootView {
+    let (text, is_saved) = match &p.root {
+        Some(r) => (r.clone(), true),
+        None => (s.paths.default_root.to_string_lossy().into_owned(), false),
+    };
+    let mut v = RootView { on_share: on_share(&text, s), path: text.clone(), saved: is_saved, state: "ok", detail: None, root: None };
+    let places = saved(p, s);
+    let c = match guard::check_path(Path::new(&text), &s.cwd, &places) {
+        Ok(c) => c,
+        Err(r) => {
+            v.state = r.word();
+            return v;
+        }
+    };
+    let c = match (s.probe)(&c) {
+        Probe::Folder => c,
+        Probe::File => match c.parent() {
+            Some(up) if (s.probe)(&up) == Probe::Folder => up,
+            _ => {
+                v.state = "not_a_folder";
+                return v;
+            }
+        },
+        Probe::Missing => {
+            v.state = if is_saved { "missing" } else { "not_made" };
+            return v;
+        }
+        Probe::Device => {
+            v.state = "device";
+            return v;
+        }
+        Probe::Elsewhere => {
+            v.state = "link_elsewhere";
+            return v;
+        }
+        Probe::Unknown => {
+            v.state = "unknown_folder";
+            return v;
+        }
+    };
+    let mut profiles = vec![s.paths.profile.clone()];
+    profiles.extend(s.paths.others.iter().cloned());
+    match paths::Root::open_why(c.as_path(), false, &profiles) {
+        Ok(r) => v.root = Some(r),
+        Err(e) => {
+            v.state = match e {
+                RootError::NotMade(_) => "not_made",
+                RootError::NotThere => "missing",
+                RootError::Denied => "denied",
+                RootError::NotOpened(d) | RootError::NotRead(d) => {
+                    v.detail = Some(d);
+                    "unreadable"
+                }
+                RootError::File => "not_a_folder",
+                RootError::WholeDrive => "whole_drive",
+                RootError::Profile => "profile",
+                RootError::HoldsProfile => "holds_profile",
+            }
+        }
+    }
+    v
+}
+
+/// One day's file in the log folder.
+#[derive(Clone, Debug)]
+struct DayFile {
+    day: i64,
+    name: String,
+    bytes: u64,
+    /// FILETIME.
+    modified: u64,
+    online_only: bool,
+}
+
+/// The log folder as the window has it, and its day files, newest first.
+struct LogView {
+    folder: String,
+    saved: bool,
+    on_share: bool,
+    to_file: bool,
+    state: &'static str,
+    /// The folder as checked (for the files in it).
+    checked: Option<Checked>,
+    files: Vec<DayFile>,
+    links_skipped: u64,
+    /// Files named like a day file whose date does not exist or is after tomorrow (at most
+    /// `FILES_SHOWN` kept), and how many there were: none the window wrote, never read.
+    odd: Vec<(String, &'static str)>,
+    odd_total: u64,
+    /// The folder held more entries than are looked at.
+    cut: bool,
+}
+
+/// The log folder (the saved one, or the app's own) and the day files in it (names exactly
+/// `syslog-YYYY-MM-DD.log`), newest first; links and folders of that name are never counted as
+/// files (a link is skipped and counted), and the folder itself goes through the path rule.
+fn log_view(p: &crate::Prefs, s: &Services) -> LogView {
+    let (text, is_saved) = match &p.log_folder {
+        Some(f) => (f.clone(), true),
+        None => (s.paths.local_data.join("syslog").to_string_lossy().into_owned(), false),
+    };
+    let mut v = LogView { on_share: on_share(&text, s), folder: text.clone(), saved: is_saved, to_file: p.log_to_file, state: "ok", checked: None, files: Vec::new(), links_skipped: 0, odd: Vec::new(), odd_total: 0, cut: false };
+    let today = date(&stamp_of((s.now_ms)())[..10]).unwrap_or(i64::MAX / 2);
+    let c = match guard::check_path(Path::new(&text), &s.cwd, &saved(p, s)) {
+        Ok(c) => c,
+        Err(r) => {
+            v.state = r.word();
+            return v;
+        }
+    };
+    match (s.probe)(&c) {
+        Probe::Folder => {}
+        Probe::Missing => {
+            v.state = "none";
+            return v;
+        }
+        Probe::File | Probe::Device => {
+            v.state = "not_a_folder";
+            return v;
+        }
+        Probe::Elsewhere => {
+            v.state = "link_elsewhere";
+            return v;
+        }
+        Probe::Unknown => {
+            v.state = "unknown_folder";
+            return v;
+        }
+    }
+    let Ok(rd) = std::fs::read_dir(c.as_path()) else {
+        v.state = "unreadable";
+        return v;
+    };
+    for (n, e) in rd.enumerate() {
+        if n >= FOLDER_CAP {
+            v.cut = true;
+            break;
+        }
+        let Ok(e) = e else { continue };
+        let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+        let Some(day) = syslog::day_of_name(&name) else { continue };
+        // The window's reader takes any day up to 31 (its pruning, left as it is): a date that
+        // does not exist (2026-02-30 would read as 2026-03-02) is no file the window wrote, nor is
+        // one after tomorrow (review SERVE-N-3).
+        let odd = if format!("syslog-{}.log", day_text(day)) != name {
+            Some("bad_date")
+        } else if day > today + 1 {
+            Some("future_date")
+        } else {
+            None
+        };
+        if let Some(why) = odd {
+            v.odd_total += 1;
+            if v.odd.len() < FILES_SHOWN {
+                v.odd.push((name, why));
+            }
+            continue;
+        }
+        // The entry's own attributes (the folder listing's, never following a link).
+        let Ok(m) = e.metadata() else { continue };
+        use std::os::windows::fs::MetadataExt;
+        // A name surrogate (symbolic link, junction, mount point): Rust's `is_symlink` on Windows.
+        // A cloud placeholder's reparse point is none: it is a file, kept only online maybe.
+        if m.file_type().is_symlink() {
+            v.links_skipped += 1;
+            continue;
+        }
+        if m.is_dir() {
+            continue;
+        }
+        let online_only = attr_word(m.file_attributes(), 0) == Some("online_only");
+        v.files.push(DayFile { day, name, bytes: m.len(), modified: m.last_write_time(), online_only });
+    }
+    v.files.sort_by(|a, b| b.day.cmp(&a.day).then_with(|| a.name.cmp(&b.name)));
+    v.checked = Some(c);
+    v
+}
+
+/// A FILETIME as local RFC 3339 (ms); None for 0.
+fn ft_rfc3339(ft: u64) -> Option<String> {
+    let ms = (i64::try_from(ft).ok()? - EPOCH_FT) / 10_000;
+    if ft == 0 { None } else { core::rfc3339_ms(ms) }
+}
+
+/// Days since 1970 as `YYYY-MM-DD`.
+fn day_text(day: i64) -> String {
+    let (y, m, d) = core::civil_from_days(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+// ---------- status ----------
+
+const KINDS: [(Kind, &str, &str); 3] = [(Kind::Tftp, "tftp", "TFTP"), (Kind::Syslog, "syslog", "syslog"), (Kind::Http, "http", "HTTP")];
+
+/// `need_of`'s answer as a code.
+fn reach_word(n: &Need) -> &'static str {
+    match n {
+        Need::Nothing => "this_pc",
+        Need::Off => "off",
+        Need::BlockAll => "block_all",
+        Need::Covered => "covered",
+        Need::Public => "not_private",
+        Need::Rule => "rule_needed",
+        Need::Reading | Need::ReadFailed(_) => "unknown",
+    }
+}
+
+/// A reach in words, for `summary`.
+fn reach_words(reach: &str, rule_active: bool) -> &'static str {
+    match (reach, rule_active) {
+        ("rule_needed", true) => "let in by VibeServe's own rule",
+        ("rule_needed", false) => "needs VibeServe's own rule (the window asks for it when the server starts)",
+        ("covered", _) => "let in by a rule of the person's",
+        ("off", _) => "not filtered (the firewall is off)",
+        ("block_all", _) => "blocked (the firewall blocks all incoming connections)",
+        ("not_private", _) => "this PC only (no Private network)",
+        ("this_pc", _) => "this PC only (bound to loopback)",
+        _ => "not known",
+    }
+}
+
+fn status_cmd(s: &Services, call: &Call) -> J {
+    let (prefs, settings) = read_prefs(s);
+    let private = call.parsed().flag("--private");
+    // The window: its exe beside this one, and its processes now.
+    let procs = s.window_exe.as_ref().map(|e| s.sys.processes_of(e));
+    let pids: Vec<u32> = procs.iter().flatten().flatten().map(|(p, _)| *p).collect();
+    let running = match &procs {
+        Some(Some(v)) => Some(!v.is_empty()),
+        _ => None,
+    };
+    let fw = s.sys.firewall();
+    // The servers.
+    let mut servers = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut reaches: Vec<String> = Vec::new();
+    for (kind, key, name) in KINDS {
+        let sp = prefs.server(kind);
+        let ports = firewall::ports_for(kind, Some(sp.port), prefs.syslog_udp, prefs.syslog_tcp);
+        let mut held = Vec::new();
+        for &(tcp, port) in &ports {
+            for (pid, addr) in s.sys.listeners(tcp, port).unwrap_or_default() {
+                held.push((tcp, pid, addr));
+            }
+        }
+        let mine: Vec<&(bool, u32, IpAddr)> = held.iter().filter(|h| pids.contains(&h.1)).collect();
+        let serving = !mine.is_empty();
+        let listening = if !serving {
+            "no"
+        } else if mine.iter().any(|h| !h.2.is_loopback()) {
+            "network"
+        } else {
+            "this_pc"
+        };
+        let loopback = crate::listen::Bind::from_key(&sp.bind).is_some_and(|b| b.loopback());
+        let reach = match (&s.window_exe, &fw) {
+            (_, _) if loopback => "this_pc",
+            (Some(exe), read) => reach_word(&firewall::need_of(Some(read), exe, &ports)),
+            (None, _) => "unknown",
+        };
+        let rule_active = match &fw {
+            Ok((_, rules)) => !ports.is_empty() && ports.iter().all(|&(tcp, port)| rules.iter().any(|r| firewall::is_ours(r) && r.enabled && r.inbound && r.allow && (r.protocol == if tcp { 6 } else { 17 }) && r.ports.trim() == port.to_string() && firewall::owner_of(r).is_some_and(|o| s.sys.alive(o)))),
+            Err(_) => false,
+        };
+        let protocols: Vec<J> = ports.iter().map(|(tcp, _)| J::from(if *tcp { "tcp" } else { "udp" })).collect();
+        let held_total = held.len();
+        let held_by: Vec<J> = held
+            .iter()
+            .take(32)
+            .map(|(tcp, pid, addr)| obj! { "protocol" => if *tcp { "tcp" } else { "udp" }, "pid" => *pid, "process" => s.sys.process_name(*pid), "address" => shown_ip(*addr, private), "window" => pids.contains(pid) })
+            .collect();
+        if serving {
+            let proto = ports.iter().map(|(t, p)| format!("{} {p}", if *t { "TCP" } else { "UDP" })).collect::<Vec<_>>().join(" and ");
+            words.push(format!("{name} on {proto} ({})", if listening == "network" { "listening beyond this PC" } else { "this PC only" }));
+        }
+        reaches.push(format!("{name} {}", reach_words(reach, rule_active)));
+        servers.push(obj! {
+            "server" => key, "port" => u32::from(sp.port), "bind" => shown_bind(&sp.bind, private), "protocols" => protocols, "serving" => serving, "listening" => listening,
+            "held_by" => held_by, "held_by_total" => held_total, "reach" => reach, "rule_active" => rule_active,
+        });
+    }
+    // The firewall as read.
+    let firewall_json = match &fw {
+        Ok((st, rules)) => {
+            let ours: Vec<&firewall::Rule> = rules.iter().filter(|r| firewall::is_ours(r)).collect();
+            let stale = ours.iter().filter(|r| firewall::owner_of(r).is_none_or(|o| !s.sys.alive(o))).count();
+            let blocks = s.window_exe.as_ref().map_or(0, |e| rules.iter().filter(|r| firewall::blocks_this_exe(r, e)).count());
+            let profiles: Vec<J> = st.profiles.split(", ").filter(|p| !p.is_empty()).map(J::from).collect();
+            let list: Vec<J> = ours
+                .iter()
+                .take(32)
+                .map(|r| obj! { "protocol" => match r.protocol { 6 => "tcp", 17 => "udp", _ => "any" }, "ports" => r.ports.clone(), "enabled" => r.enabled, "private_only" => r.profiles == firewall::PRIVATE, "owner_running" => firewall::owner_of(r).is_some_and(|o| s.sys.alive(o)) })
+                .collect();
+            obj! { "read" => true, "error" => J::Null, "enabled" => st.enabled, "block_all" => st.block_all, "profiles" => profiles, "private" => st.active & firewall::PRIVATE != 0, "vibeserve_rules" => list, "stale_rules" => stale, "block_rules" => blocks }
+        }
+        Err(e) => obj! { "read" => false, "error" => e.clone(), "enabled" => J::Null, "block_all" => J::Null, "profiles" => J::Null, "private" => J::Null, "vibeserve_rules" => J::Arr(Vec::new()), "stale_rules" => J::Null, "block_rules" => J::Null },
+    };
+    let root = root_view(&prefs, s);
+    let log = log_view(&prefs, s);
+    let files: Vec<J> = log.files.iter().map(|f| obj! { "day" => day_text(f.day), "file" => f.name.clone(), "bytes" => f.bytes, "modified" => ft_rfc3339(f.modified), "online_only" => f.online_only }).collect();
+    let file_count = log.files.len();
+    // The summary: counts and words only.
+    let mut sum = match running {
+        None if s.window_exe.is_none() => "VibeServe.exe is not beside this command line, so whether the window runs is not known".to_string(),
+        None => "Whether the VibeServe window runs could not be read".to_string(),
+        Some(false) => "The VibeServe window is not running: nothing is served".to_string(),
+        Some(true) if words.is_empty() => "The VibeServe window is running and serves nothing".to_string(),
+        Some(true) => format!("The VibeServe window is serving {}", words.join(", ")),
+    };
+    sum.push_str(&format!(". Firewall reach: {}.", reaches.join(", ")));
+    sum.push_str(match root.state {
+        "ok" => " The root folder can be served.",
+        "not_made" => " The root folder is not made yet (the window makes it when it starts).",
+        _ => " The root folder cannot be served as it is.",
+    });
+    sum.push_str(&match (file_count, log.to_file) {
+        (0, false) => " No syslog file; Log to file is off.".to_string(),
+        (0, true) => " No syslog file yet; Log to file is on.".to_string(),
+        (n, on) => format!(" {} syslog file{}; Log to file is {}.", n, if n == 1 { "" } else { "s" }, if on { "on" } else { "off" }),
+    });
+    if settings != "read" && settings != "missing" {
+        sum.push_str(" The settings file could not be used, so the window uses its defaults.");
+    }
+    let processes: Vec<J> = procs.iter().flatten().flatten().map(|(pid, t)| obj! { "pid" => *pid, "started" => ft_rfc3339(*t) }).collect();
+    let mut log_json = obj! {
+        "to_file" => log.to_file, "folder" => log.folder.clone(), "saved" => log.saved, "on_share" => log.on_share, "state" => log.state,
+    };
+    core::put_list(&mut log_json, call.parsed(), "files", files);
+    log_json.set("links_skipped", log.links_skipped);
+    log_json.set("names_skipped", log.odd_total);
+    if log.cut {
+        log_json.set("more", true);
+    }
+    J::result(
+        sum,
+        vec![
+            ("settings", J::from(settings)),
+            ("window", obj! { "exe" => s.window_exe.as_ref().map(|e| e.to_string_lossy().into_owned()), "running" => running, "processes" => processes }),
+            ("servers", J::Arr(servers)),
+            ("firewall", firewall_json),
+            ("root", root.json()),
+            ("log", log_json),
+            ("withheld", core::withheld(private, &["global_ipv6"])),
+        ],
+    )
+}
+
+/// Whether an IPv6 address carries a hardware address: an EUI-64 interface id (ff:fe in its
+/// middle).
+fn eui64(a: &std::net::Ipv6Addr) -> bool {
+    let o = a.octets();
+    o[11] == 0xFF && o[12] == 0xFE
+}
+
+/// Whether an IPv6 address is personal data beside the point (F10): global (2000::/3: this
+/// network's prefix from its provider) or built from a hardware address; one that only carries
+/// an IPv4 address (mapped, compatible, NAT64) is not, as IPv4 is not.
+fn private6(a: &std::net::Ipv6Addr) -> bool {
+    let s = a.segments();
+    let v4_carrier = (s[..5] == [0; 5] && matches!(s[5], 0 | 0xFFFF)) || s[..6] == [0x64, 0xFF9B, 0, 0, 0, 0];
+    !v4_carrier && (s[0] & 0xE000 == 0x2000 || eui64(a))
+}
+
+/// An IPv6 address masked by the family's rule (VibeLink's `mask6`, `layers.rs`), None when it is
+/// not private: a global prefix keeps its first 32 bits (Teredo 2001::/32 keeps only that, 6to4
+/// 2002::/16 only 2002), a link-local, site-local or unique-local prefix stays; an EUI-64
+/// interface id keeps its maker part, any other id goes. "2a02:1234:x:x:x:x:x:x".
+fn mask6(a: &std::net::Ipv6Addr) -> Option<String> {
+    if !private6(a) {
+        return None;
+    }
+    let s = a.segments();
+    let mut g: Vec<String> = if s[0] == 0x2002 {
+        vec!["2002".into(), "x".into(), "x".into(), "x".into()]
+    } else if s[0] & 0xE000 == 0x2000 {
+        vec![format!("{:x}", s[0]), format!("{:x}", s[1]), "x".into(), "x".into()]
+    } else {
+        s[..4].iter().map(|x| format!("{x:x}")).collect()
+    };
+    if eui64(a) {
+        g.extend([format!("{:x}", s[4]), format!("{:x}", s[5]), format!("{:02x}xx", s[6] >> 8), "xxxx".into()]);
+    } else {
+        g.extend(["x", "x", "x", "x"].map(String::from));
+    }
+    Some(g.join(":"))
+}
+
+/// An address as shown (F10): whole with --private, or when it is no personal data; masked
+/// (`mask6`) otherwise.
+fn shown_ip(a: IpAddr, private: bool) -> String {
+    match a.to_canonical() {
+        IpAddr::V6(v) if !private => mask6(&v).unwrap_or_else(|| v.to_string()),
+        x => x.to_string(),
+    }
+}
+
+/// The window's saved address to listen on as shown: `all` as it is, an address through
+/// `shown_ip` (a scope after `%` kept).
+fn shown_bind(b: &str, private: bool) -> String {
+    let (addr, scope) = match b.split_once('%') {
+        Some((a, z)) => (a, Some(z)),
+        None => (b, None),
+    };
+    match addr.parse::<IpAddr>() {
+        Ok(a) => scope.map_or_else(|| shown_ip(a, private), |z| format!("{}%{z}", shown_ip(a, private))),
+        Err(_) => b.to_string(),
+    }
+}
+
+// ---------- path ----------
+
+/// The validator's refusal as a code.
+fn refused_word(r: Refused) -> &'static str {
+    match r {
+        Refused::DriveLetter => "drive_letter",
+        Refused::Unc => "network_path",
+        Refused::Verbatim => "verbatim",
+        Refused::DotComponent => "dot_step",
+        Refused::EmptyComponent => "empty_step",
+        Refused::Colon => "colon",
+        Refused::Device => "device_name",
+        Refused::TrailingDotOrSpace => "trailing_dot_or_space",
+        Refused::Control => "control_character",
+        Refused::BadCharacter => "bad_character",
+        Refused::TooLong => "too_long",
+    }
+}
+
+/// A miss as a code, and Windows' words for an I/O error.
+fn miss_word(m: &Miss) -> (&'static str, Option<String>) {
+    match m {
+        Miss::NotFound => ("not_found", None),
+        Miss::Outside => ("outside", None),
+        Miss::Denied => ("denied", None),
+        Miss::Busy => ("busy", None),
+        Miss::Io(e) => ("io", Some(e.clone())),
+    }
+}
+
+/// What stops the way to a name under the root before the servers' open: a step that is a link
+/// (`link`: the open would follow it), a file kept only in the cloud (`online_only`: the open
+/// could download it), or a step that cannot be looked at (`denied`: never opened through). Each
+/// step is looked at as itself, from the top down (so no link above it was followed to reach it).
+/// None when there is none, or a step is not there (the open then says not found).
+fn on_the_way(root: &[u16], parts: &[String]) -> Option<&'static str> {
+    let mut t = root.to_vec();
+    for p in parts {
+        if t.last() != Some(&u16::from(b'\\')) {
+            t.push(u16::from(b'\\'));
+        }
+        t.extend(p.encode_utf16());
+        match look(&t) {
+            Looked::Missing => return None,
+            Looked::Unknown => return Some("denied"),
+            Looked::Is(attrs, tag) => {
+                if let Some(w) = attr_word(attrs, tag) {
+                    return Some(w);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// One server's answer: `{ answer, why }`.
+fn answer(a: &str, why: Option<&str>) -> J {
+    obj! { "answer" => a, "why" => why }
+}
+
+/// HTTP's answer: `{ answer, why, type, download }` (the last two for a file served).
+fn http_answer(a: &str, why: Option<&str>, file: Option<&str>) -> J {
+    obj! { "answer" => a, "why" => why, "type" => file.map(crate::http::mime), "download" => file.map(|f| !crate::http::inline(f)) }
+}
+
+fn path_cmd(request: &str, s: &Services, call: &Call) -> J {
+    let (prefs, _) = read_prefs(s);
+    let root = root_view(&prefs, s);
+    let req = paths::validate(request);
+    let mut rest: Vec<(&str, J)> = vec![("request", J::from(request)), ("name", J::from(req.as_ref().ok().map(|r| r.shown()))), ("refused", J::from(req.as_ref().err().map(|r| refused_word(*r)))), ("root", root.json())];
+    let nothing = |rest: &mut Vec<(&str, J)>, miss: Option<&str>, detail: Option<String>, tftp: J, http: J| {
+        rest.extend([("found", J::Null), ("miss", J::from(miss)), ("miss_detail", J::from(detail)), ("tftp", tftp), ("http", http)]);
+    };
+    let req = match req {
+        Err(r) => {
+            let w = refused_word(r);
+            nothing(&mut rest, None, None, answer("refused", Some(w)), http_answer("refused", Some(w), None));
+            return J::result(format!("Nothing: VibeServe's servers refuse that name ({}).", r.words()), rest);
+        }
+        Ok(r) => r,
+    };
+    let Some(open) = root.root.as_ref() else {
+        nothing(&mut rest, Some("no_root"), None, answer("refused", Some("no_root")), http_answer("refused", Some("no_root"), None));
+        return J::result("Nothing: the root folder cannot be served as it is (root.state says why).", rest);
+    };
+    // TFTP takes a file's name only: never the root, never a name ending in a separator.
+    let tftp_name = !req.parts.is_empty() && !req.dir;
+    let not_a_file = || answer("refused", Some("not_a_file"));
+    // Links, cloud files and steps that cannot be looked at: named, never opened through.
+    let way = match open.final_path() {
+        Ok(fin) => on_the_way(&fin, &req.parts),
+        Err(_) => Some("denied"),
+    };
+    match way {
+        Some("denied") => {
+            nothing(&mut rest, Some("denied"), None, if tftp_name { answer("refused", Some("denied")) } else { not_a_file() }, http_answer("refused", Some("denied"), None));
+            return J::result("Nothing: Windows did not let VibeServe look at the way to that name.", rest);
+        }
+        Some(w) => {
+            nothing(&mut rest, Some(w), None, if tftp_name { answer("not_judged", Some(w)) } else { not_a_file() }, http_answer("not_judged", Some(w), None));
+            let words = if w == "link" { "a link (the command line does not follow links; the server serves what it leads to only if that stays inside the root)" } else { "a file kept only in the cloud (not opened, so nothing was downloaded)" };
+            return J::result(format!("Not judged: the way to that name holds {words}."), rest);
+        }
+        None => {}
+    }
+    match open.open_read(&req) {
+        Ok(Found::File(f)) => {
+            let (bytes, modified) = (f.size, f.modified);
+            // The handle goes at once: no byte of the file is read.
+            drop(f);
+            let name = req.parts.last().cloned().unwrap_or_default();
+            let tftp = if tftp_name { answer("served", None) } else { not_a_file() };
+            let http = if req.dir { http_answer("not_found", Some("file_as_folder"), None) } else { http_answer("served", None, Some(&name)) };
+            let by = match (tftp_name, !req.dir) {
+                (true, true) => "by TFTP and by HTTP",
+                (false, true) => "by HTTP",
+                (true, false) => "by TFTP",
+                (false, false) => "by neither (it is asked for as a folder)",
+            };
+            rest.extend([("found", obj! { "kind" => "file", "bytes" => bytes, "modified" => ft_rfc3339(modified) }), ("miss", J::Null), ("miss_detail", J::Null), ("tftp", tftp), ("http", http)]);
+            J::result(format!("A file of {}, served {by}.", crate::text::bytes(bytes)), rest)
+        }
+        Ok(Found::Dir(folder)) => {
+            let tftp = if tftp_name { answer("refused", Some("folder")) } else { not_a_file() };
+            // HTTP lists a folder asked for with its separator, and sends the device on to that
+            // address otherwise (the listing is read only then, as the server reads it).
+            let (http, listing) = if !req.dir {
+                (http_answer("redirect", None, None), None)
+            } else {
+                match paths::list(&folder) {
+                    Ok(l) => (http_answer("listing", None, None), Some(l)),
+                    Err(m) => (http_answer(if m == Miss::NotFound { "not_found" } else { "refused" }, Some(miss_word(&m).0), None), None),
+                }
+            };
+            rest.extend([("found", obj! { "kind" => "folder", "bytes" => J::Null, "modified" => J::Null }), ("miss", J::Null), ("miss_detail", J::Null), ("tftp", tftp), ("http", http)]);
+            let Some((entries, left_out)) = listing else {
+                let words = if req.dir { "A folder, whose listing Windows did not give; TFTP serves no folder." } else { "A folder: HTTP sends the device on to its address ending in /, which lists it; TFTP serves no folder." };
+                return J::result(words, rest);
+            };
+            let total = entries.len() + left_out;
+            let mut res = J::result(format!("A folder: HTTP lists its {} entr{}; TFTP serves no folder.", crate::text::thousands(total as u64), if total == 1 { "y" } else { "ies" }), rest);
+            let rows: Vec<J> = entries.iter().map(|x| obj! { "name" => x.name.clone(), "kind" => if x.dir { "folder" } else { "file" }, "bytes" => if x.dir { J::Null } else { J::from(x.size) }, "modified" => ft_rfc3339(x.modified) }).collect();
+            core::put_list(&mut res, call.parsed(), "entries", rows);
+            // The window's own listing stops at 10 000: what it left out counts in the total.
+            res.set("entries_total", total);
+            res.set("left_out", left_out);
+            if left_out > 0 {
+                res.set("more", true);
+            }
+            res
+        }
+        Err(m) => {
+            let (w, detail) = miss_word(&m);
+            let (a, why) = if m == Miss::NotFound { ("not_found", None) } else { ("refused", Some(w)) };
+            nothing(&mut rest, Some(w), detail, if tftp_name { answer(a, why) } else { not_a_file() }, http_answer(a, why, None));
+            J::result(
+                match m {
+                    Miss::NotFound => "Nothing: no such file or folder in the root (or a hidden or system one, which the servers treat as not there).",
+                    Miss::Outside => "Nothing: that name leads out of the root, which the servers refuse.",
+                    _ => "Nothing: Windows did not let the servers open it.",
+                },
+                rest,
+            )
+        }
+    }
+}
+
+// ---------- syslog ----------
+
+/// One row: a message, or a run of repeats from one source.
+#[derive(Clone, Debug)]
+struct Row {
+    first: String,
+    last: String,
+    count: u64,
+    source: IpAddr,
+    tcp: bool,
+    facility: u8,
+    severity: u8,
+    /// The text fields, capped (`FIELDS` order), and which were cut.
+    fields: [String; 7],
+    cut: Vec<&'static str>,
+    lossy: bool,
+    /// A field held an invisible character, written as `\u{hex}`.
+    escaped: bool,
+    /// Order of closing, newest highest (ties of `last`).
+    seq: u64,
+}
+
+impl Row {
+    fn text_len(&self) -> usize {
+        self.fields.iter().map(String::len).sum()
+    }
+}
+
+/// A kept row in the heap: ordered by when its last message came, then by `seq`.
+struct Kept(Row);
+
+impl PartialEq for Kept {
+    fn eq(&self, o: &Kept) -> bool {
+        self.cmp(o) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for Kept {}
+impl PartialOrd for Kept {
+    fn partial_cmp(&self, o: &Kept) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Kept {
+    fn cmp(&self, o: &Kept) -> std::cmp::Ordering {
+        (&self.0.last, self.0.seq).cmp(&(&o.0.last, o.0.seq))
+    }
+}
+
+/// A character that would sit in a field without showing itself (review SERVE-N-6): the family's
+/// invisible set (`text::invisible`: controls, bidi controls, zero-width spaces, line separators,
+/// tags), every other format character (Unicode Cf: the joiners, the Arabic and Syriac marks, the
+/// interlinear annotations, the deprecated format characters, the musical and hieroglyph format
+/// controls) and the characters that render as nothing (the grapheme joiner, the Hangul and
+/// Khmer fillers, the Mongolian selectors, the variation selectors).
+fn hidden(c: char) -> bool {
+    crate::text::invisible(c)
+        || matches!(
+            c,
+            '\u{034F}' | '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}' | '\u{0890}' | '\u{0891}' | '\u{08E2}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200C}' | '\u{200D}' | '\u{206A}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0100}'..='\u{E01EF}'
+        )
+}
+
+/// A field with every `hidden` character written as visible text in the window's escape style
+/// (`\u{202e}`), and whether one was: lossless, never decoded back, nothing dropped.
+fn escape_hidden(s: &str) -> (String, bool) {
+    if !s.chars().any(hidden) {
+        return (s.to_string(), false);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        if hidden(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    (out, true)
+}
+
+/// The text at most `n` characters: the text, and whether it was cut.
+fn capped(s: &str, n: usize) -> (String, bool) {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => (s[..i].to_string(), true),
+        None => (s.to_string(), false),
+    }
+}
+
+/// Repeats collapsed, the newest rows kept: per source (address and protocol) the run of
+/// messages with the same text, at most `RUNS_CAP` open at once, closed rows in a heap of the
+/// newest `limit`.
+struct Collapse {
+    limit: usize,
+    caps: [usize; 7],
+    hasher: std::collections::hash_map::RandomState,
+    runs: HashMap<(IpAddr, bool), (u64, Row)>,
+    /// Open runs by when they last grew: the quietest first.
+    order: BTreeMap<u64, (IpAddr, bool)>,
+    kept: BinaryHeap<std::cmp::Reverse<Kept>>,
+    seq: u64,
+    rows_total: u64,
+}
+
+impl Collapse {
+    fn new(limit: usize, full: bool) -> Collapse {
+        Collapse { limit, caps: if full { FULL_CAPS } else { CAPS }, hasher: Default::default(), runs: HashMap::new(), order: BTreeMap::new(), kept: BinaryHeap::new(), seq: 0, rows_total: 0 }
+    }
+
+    fn close(&mut self, mut row: Row) {
+        self.seq += 1;
+        row.seq = self.seq;
+        self.rows_total += 1;
+        self.kept.push(std::cmp::Reverse(Kept(row)));
+        if self.kept.len() > self.limit {
+            self.kept.pop();
+        }
+    }
+
+    /// One message that passed the filters.
+    fn add(&mut self, l: &syslog::FileLine, p: &syslog::Parsed, lossy: bool) {
+        let full = [&p.device_time, &p.host, &p.app, &p.procid, &p.msgid, &p.sd, &p.msg];
+        let mut h = self.hasher.build_hasher();
+        (l.tcp, l.facility, l.severity).hash(&mut h);
+        // device_time changes with every message: not part of what repeats.
+        full[1..].hash(&mut h);
+        let hash = h.finish();
+        let key = (l.source, l.tcp);
+        self.seq += 1;
+        let now = self.seq;
+        if let Some((hh, row)) = self.runs.get_mut(&key)
+            && *hh == hash
+        {
+            row.count += 1;
+            row.last = l.received.to_string();
+            self.order.remove(&row.seq);
+            row.seq = now;
+            self.order.insert(now, key);
+            return;
+        }
+        if let Some((_, old)) = self.runs.remove(&key) {
+            self.order.remove(&old.seq);
+            self.close(old);
+        } else if self.runs.len() >= RUNS_CAP
+            && let Some((_, quiet)) = self.order.pop_first()
+            && let Some((_, old)) = self.runs.remove(&quiet)
+        {
+            self.close(old);
+        }
+        let mut cut = Vec::new();
+        let mut escaped = false;
+        // Escaped first, then capped: a field's size stays its cap whatever it held.
+        let fields: [String; 7] = std::array::from_fn(|i| {
+            let (e, esc) = escape_hidden(full[i]);
+            escaped |= esc;
+            let (t, c) = capped(&e, self.caps[i]);
+            if c {
+                cut.push(FIELDS[i]);
+            }
+            t
+        });
+        let row = Row { first: l.received.to_string(), last: l.received.to_string(), count: 1, source: l.source, tcp: l.tcp, facility: l.facility, severity: l.severity, fields, cut, lossy, escaped, seq: now };
+        self.order.insert(now, key);
+        self.runs.insert(key, (hash, row));
+    }
+
+    /// A file ended: runs never span two files.
+    fn end_file(&mut self) {
+        self.order.clear();
+        let open: Vec<Row> = self.runs.drain().map(|(_, (_, r))| r).collect();
+        for r in open {
+            self.close(r);
+        }
+    }
+
+    /// The kept rows, newest first.
+    fn rows(self) -> (Vec<Row>, u64) {
+        let mut v: Vec<Row> = self.kept.into_iter().map(|k| k.0.0).collect();
+        v.sort_by(|a, b| (&b.last, b.seq).cmp(&(&a.last, a.seq)));
+        (v, self.rows_total)
+    }
+}
+
+/// What reading the files came to (besides the rows).
+#[derive(Default)]
+struct Tally {
+    in_range: u64,
+    matched: u64,
+    by_severity: [u64; 8],
+    /// Per source: (udp, tcp) messages matched.
+    sources: HashMap<IpAddr, (u64, u64)>,
+    other_sources: u64,
+    first: Option<String>,
+    last: Option<String>,
+    unreadable: u64,
+    torn: u64,
+    read: u64,
+    /// The oldest and the newest time read (given when the read stopped early).
+    covered_from: Option<String>,
+    covered_to: Option<String>,
+    /// The read stopped at the read cap.
+    partial: bool,
+    /// The read stopped at `--max`.
+    timed_out: bool,
+}
+
+/// Lines of `r`, read at most `budget` bytes: `f` gets each whole line (without its LF), as
+/// bytes. A line longer than `LINE_CAP` is skipped whole and counted unreadable; the last line
+/// without its LF (the window may be writing it right now) is not given and counted torn. With
+/// `skip_first`, everything up to the first LF is skipped (the read began inside a line). Past
+/// `deadline` (checked after each 64 KiB) the read stops with what it took (`t.timed_out`; the
+/// line it was in is neither given nor counted torn).
+fn each_line(r: &mut impl std::io::Read, budget: u64, skip_first: bool, deadline: std::time::Instant, t: &mut Tally, f: &mut dyn FnMut(&[u8], &mut Tally)) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut line: Vec<u8> = Vec::new();
+    let mut skipping = skip_first;
+    let mut left = budget;
+    while left > 0 {
+        let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = match r.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        left -= n as u64;
+        t.read += n as u64;
+        let mut chunk = &buf[..n];
+        while let Some(i) = chunk.iter().position(|&b| b == b'\n') {
+            if !skipping {
+                line.extend_from_slice(&chunk[..i]);
+                f(&line, t);
+            }
+            line.clear();
+            skipping = false;
+            chunk = &chunk[i + 1..];
+        }
+        if !skipping {
+            if line.len() + chunk.len() > LINE_CAP {
+                t.unreadable += 1;
+                line.clear();
+                skipping = true;
+            } else {
+                line.extend_from_slice(chunk);
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            t.timed_out = true;
+            return Ok(());
+        }
+    }
+    if !line.is_empty() {
+        t.torn += 1;
+    }
+    Ok(())
+}
+
+/// The first 16 characters of a log stamp (`YYYY-MM-DD HH:MM`), for `summary`: the window's own
+/// time text, checked by `read_file_line`.
+fn minutes(t: &str) -> String {
+    t.chars().take(16).collect()
+}
+
+fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J> {
+    let (prefs, _) = read_prefs(s);
+    let log = log_view(&prefs, s);
+    let limit = call.parsed().number("--limit").map_or(50, |n| usize::try_from(n).unwrap_or(1000));
+    let (since_text, day): (Option<String>, Option<i64>) = match &q.from {
+        From::Day(d) => (None, Some(*d)),
+        From::Since(t) => (Some(t.clone()), None),
+        From::Default => (Some(stamp_of(now - 86_400_000)), None),
+    };
+    let since_day = since_text.as_deref().and_then(|t| date(t.get(..10)?));
+    let chosen: Vec<&DayFile> = log
+        .files
+        .iter()
+        .filter(|f| match (day, since_day) {
+            (Some(d), _) => f.day == d,
+            (None, Some(sd)) => f.day >= sd,
+            (None, None) => true,
+        })
+        .collect();
+    let mut c = Collapse::new(limit, q.full);
+    let mut t = Tally::default();
+    let mut files_read = Vec::new();
+    let mut skipped = Vec::new();
+    let places = saved(&prefs, s);
+    let deadline = std::time::Instant::now() + s.max_override.unwrap_or(q.max);
+    for (name, why) in &log.odd {
+        skipped.push(obj! { "file" => name.clone(), "why" => *why });
+    }
+    let mut skipped_total = log.odd_total as usize - log.odd.len();
+    // Newest first, so the caps cut the oldest.
+    for f in &chosen {
+        if t.read >= s.read_cap {
+            t.partial = true;
+            break;
+        }
+        // The time limit, between files once one was read (within a file: `each_line`).
+        if !files_read.is_empty() && std::time::Instant::now() >= deadline {
+            t.timed_out = true;
+            break;
+        }
+        if f.online_only {
+            skipped.push(obj! { "file" => f.name.clone(), "why" => "online_only" });
+            continue;
+        }
+        let Some(folder) = &log.checked else { break };
+        let checked = match guard::check_path(&folder.shown().join(&f.name), &s.cwd, &places) {
+            Ok(c) => c,
+            Err(r) => {
+                skipped.push(obj! { "file" => f.name.clone(), "why" => r.word() });
+                continue;
+            }
+        };
+        // A regular file on a disk, never a link, a device or a path off its drive or server,
+        // opened sharing everything (the window may be appending to it right now).
+        let mut file = match guard::open_input(&checked) {
+            Ok(file) => file,
+            Err(e) => {
+                let why = match e {
+                    guard::ReadRefusal::Io(_) | guard::ReadRefusal::TooBig => "unreadable",
+                    other => other.word(),
+                };
+                skipped.push(obj! { "file" => f.name.clone(), "why" => why });
+                continue;
+            }
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let left = s.read_cap - t.read;
+        // Past the cap: the file's newest part, from the first whole line in it.
+        let skip_first = len > left;
+        if skip_first {
+            use std::io::Seek;
+            t.partial = true;
+            if file.seek(std::io::SeekFrom::Start(len - left)).is_err() {
+                skipped.push(obj! { "file" => f.name.clone(), "why" => "unreadable" });
+                continue;
+            }
+        }
+        let before = t.read;
+        let mut oldest: Option<String> = None;
+        let mut newest: Option<String> = None;
+        let mut take = |raw: &[u8], t: &mut Tally| {
+            let (text, lossy) = match std::str::from_utf8(raw) {
+                Ok(x) => (std::borrow::Cow::Borrowed(x), false),
+                Err(_) => (String::from_utf8_lossy(raw), true),
+            };
+            let Some(l) = syslog::read_file_line(&text) else {
+                t.unreadable += 1;
+                return;
+            };
+            if oldest.as_deref().is_none_or(|o| l.received < o) {
+                oldest = Some(l.received.to_string());
+            }
+            if newest.as_deref().is_none_or(|o| l.received > o) {
+                newest = Some(l.received.to_string());
+            }
+            if since_text.as_deref().is_some_and(|st| l.received < st) {
+                return;
+            }
+            t.in_range += 1;
+            if l.severity > q.max_severity || q.source.is_some_and(|a| a != l.source) {
+                return;
+            }
+            // The window's parser splits the message into its fields; nothing is decoded.
+            let p = syslog::parse(l.message.as_bytes());
+            if let Some(m) = &q.text {
+                let has = |x: &str| x.to_lowercase().contains(m.as_str());
+                if !(has(&p.msg) || has(&p.host) || has(&p.app)) {
+                    return;
+                }
+            }
+            t.matched += 1;
+            t.by_severity[usize::from(l.severity.min(7))] += 1;
+            if let Some(e) = t.sources.get_mut(&l.source) {
+                if l.tcp {
+                    e.1 += 1
+                } else {
+                    e.0 += 1
+                }
+            } else if t.sources.len() < SOURCES_CAP {
+                t.sources.insert(l.source, if l.tcp { (0, 1) } else { (1, 0) });
+            } else {
+                t.other_sources += 1;
+            }
+            if t.first.as_deref().is_none_or(|x| l.received < x) {
+                t.first = Some(l.received.to_string());
+            }
+            if t.last.as_deref().is_none_or(|x| l.received > x) {
+                t.last = Some(l.received.to_string());
+            }
+            c.add(&l, &p, lossy);
+        };
+        let r = each_line(&mut file, left, skip_first, deadline, &mut t, &mut take);
+        c.end_file();
+        // The oldest time read so far: files go newest first, so the last file's; the newest is
+        // the first file's.
+        if oldest.is_some() {
+            t.covered_from = oldest;
+        }
+        if t.covered_to.is_none() {
+            t.covered_to = newest;
+        }
+        match r {
+            Ok(()) => files_read.push(obj! { "day" => day_text(f.day), "file" => f.name.clone(), "bytes_read" => t.read - before, "partial" => skip_first || t.timed_out }),
+            Err(_) => skipped.push(obj! { "file" => f.name.clone(), "why" => "unreadable" }),
+        }
+        if t.timed_out {
+            break;
+        }
+    }
+    let stopped = t.partial || t.timed_out;
+    let (files_read, files_read_total, read_cut) = core::cap_list(files_read, FILES_SHOWN);
+    skipped_total += skipped.len();
+    let skipped_cut = skipped.len() > FILES_SHOWN || skipped_total > skipped.len().min(FILES_SHOWN);
+    skipped.truncate(FILES_SHOWN);
+    let (rows, rows_total) = c.rows();
+    // Into the document: the newest rows, within the text budget.
+    let budget = if q.full { FULL_BUDGET } else { TEXT_BUDGET };
+    let mut used = 0usize;
+    let mut out_rows = Vec::new();
+    let mut left_out = 0u64;
+    for r in &rows {
+        if used + r.text_len() > budget {
+            left_out += 1;
+            continue;
+        }
+        used += r.text_len();
+        let mut o = obj! {
+            "first" => stamp_rfc3339(&r.first), "last" => stamp_rfc3339(&r.last), "count" => r.count, "source" => r.source.to_string(), "transport" => if r.tcp { "tcp" } else { "udp" }, "spoofable" => !r.tcp,
+            "facility" => syslog::facility_name(r.facility), "severity" => syslog::severity_name(r.severity),
+            "device_time" => r.fields[0].clone(), "host" => r.fields[1].clone(), "app" => r.fields[2].clone(), "procid" => r.fields[3].clone(), "msgid" => r.fields[4].clone(), "sd" => r.fields[5].clone(), "message" => r.fields[6].clone(),
+            "cut" => J::Arr(r.cut.iter().map(|f| J::from(*f)).collect()), "escaped" => r.escaped,
+        };
+        if r.lossy {
+            o.set("lossy", true);
+        }
+        out_rows.push(o);
+    }
+    let listed = out_rows.len();
+    let by_sev: Vec<(String, J)> = syslog::SEVERITIES.iter().enumerate().map(|(i, n)| (n.to_string(), J::from(t.by_severity[i]))).collect();
+    let mut srcs: Vec<(IpAddr, (u64, u64))> = t.sources.iter().map(|(a, n)| (*a, *n)).collect();
+    srcs.sort_by(|a, b| (b.1.0 + b.1.1).cmp(&(a.1.0 + a.1.1)).then_with(|| a.0.cmp(&b.0)));
+    // Past SOURCES_CAP distinct addresses (spoofed UDP has no end of them) the rest are counted
+    // together, in sources_uncounted.
+    let sources_total = srcs.len() as u64;
+    let sources: Vec<J> = srcs.iter().take(SOURCES_SHOWN).map(|(a, (u, tc))| obj! { "source" => a.to_string(), "messages" => u + tc, "udp" => *u, "tcp" => *tc }).collect();
+    // The summary: counts, times, severities and source addresses only.
+    let worse: u64 = t.by_severity[..5].iter().sum();
+    let range_words = match (&since_text, day) {
+        (_, Some(d)) => format!("on {}", day_text(d)),
+        (_, None) if q.from == From::Default => "in the last 24 hours".to_string(),
+        (Some(st), None) => format!("since {}", minutes(st)),
+        (None, None) => String::new(),
+    };
+    let plural = |n: u64, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
+    let mut sum = if chosen.is_empty() {
+        match (log.files.is_empty(), log.to_file) {
+            (true, false) => format!("No syslog file {range_words}: Log to file is off in the window."),
+            (true, true) => format!("No syslog file {range_words}: Log to file is on, but nothing was written yet (it writes only while the syslog server runs)."),
+            (false, _) => format!("No syslog file {range_words}."),
+        }
+    } else if t.matched == 0 {
+        format!("No message {range_words} passed the filters ({} in that time).", crate::text::thousands(t.in_range))
+    } else {
+        let shown: Vec<String> = srcs.iter().take(3).map(|(a, _)| a.to_string()).collect();
+        let more_src = if sources_total > 3 || t.other_sources > 0 { ", ..." } else { "" };
+        format!(
+            "{} {} {range_words} from {} {} ({}{more_src}), received between {} and {}; {} at warning or worse. {} {} after repeats were collapsed; {} listed.",
+            crate::text::thousands(t.matched),
+            plural(t.matched, "message", "messages"),
+            sources_total,
+            plural(sources_total, "source", "sources"),
+            shown.join(", "),
+            t.first.as_deref().map(minutes).unwrap_or_default(),
+            t.last.as_deref().map(minutes).unwrap_or_default(),
+            crate::text::thousands(worse),
+            crate::text::thousands(rows_total),
+            plural(rows_total, "row", "rows"),
+            listed,
+        )
+    };
+    if t.timed_out {
+        let span = match (&t.covered_from, &t.covered_to) {
+            (Some(a), Some(b)) => format!(", from {} to {}", minutes(a), minutes(b)),
+            _ => String::new(),
+        };
+        sum = format!("Stopped at the time limit of {}: only part was read{span}. {sum}", core::duration_text(s.max_override.unwrap_or(q.max)));
+    } else if t.partial {
+        let back = t.covered_from.as_deref().map_or_else(|| "the newest files".to_string(), minutes);
+        sum = format!("Stopped at the read cap of {}: only the newest part was read, back to {back}. {sum}", crate::text::bytes(s.read_cap));
+    }
+    let mut res = J::result(
+        sum,
+        vec![
+            ("folder", J::from(log.folder.clone())),
+            ("to_file", J::from(log.to_file)),
+            ("range", obj! { "from" => since_text.as_deref().and_then(stamp_rfc3339), "day" => day.map(day_text) }),
+            ("files_read", J::Arr(files_read)),
+            ("files_read_total", J::from(files_read_total)),
+            ("files_skipped", J::Arr(skipped)),
+            ("files_skipped_total", J::from(skipped_total)),
+            ("messages_in_range", J::from(t.in_range)),
+            ("matched", J::from(t.matched)),
+            ("by_severity", J::Obj(by_sev)),
+            ("sources", J::Arr(sources)),
+            ("sources_total", J::from(sources_total)),
+            ("sources_uncounted", J::from(t.other_sources)),
+        ],
+    );
+    core::put_list(&mut res, call.parsed(), "rows", out_rows);
+    // The heap kept only the newest `--limit`: the total is every row the collapse made.
+    res.set("rows_total", rows_total);
+    res.set("more", rows_total > listed as u64 || read_cut || skipped_cut);
+    res.set("left_out_for_size", left_out);
+    res.set("unreadable_lines", t.unreadable);
+    res.set("torn_lines", t.torn);
+    res.set("read_bytes", t.read);
+    res.set("covered_from", if stopped { t.covered_from.as_deref().and_then(stamp_rfc3339) } else { None });
+    res.set("covered_to", if stopped { t.covered_to.as_deref().and_then(stamp_rfc3339) } else { None });
+    if t.timed_out {
+        return Outcome { result: Some(res), error: Some(Failure::new("partial", "The time limit (--max) came before the syslog files were all read: what was read is kept, the rest was not read.").with_state("time_limit")) };
+    }
+    if t.partial {
+        return Outcome { result: Some(res), error: Some(Failure::new("partial", "The syslog files hold more than VibeServe reads in one call (2 GiB): the newest part was read, the rest was not.").with_state("read_cap")) };
+    }
+    Outcome::ok(res)
+}

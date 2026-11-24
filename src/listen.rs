@@ -716,6 +716,39 @@ pub fn owners(tcp: bool, port: u16) -> Option<Vec<Owner>> {
     Some(pids.into_iter().map(|pid| Owner { pid, name: process_name(pid) }).collect())
 }
 
+/// `owners`' tables row by row: each process that has `port` open for `tcp` (listening) or UDP,
+/// with the local address it holds it on (`::` or `0.0.0.0` for every address), IPv4 and IPv6.
+/// Read from Windows' own tables on this PC (no packet); None when they could not be read. For
+/// the command line's `status` (src/cli.rs), which says whether the window listens beyond this PC.
+pub fn listeners(tcp: bool, port: u16) -> Option<Vec<(u32, IpAddr)>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::*;
+    let pport = |d: u32| u16::from_be(d as u16);
+    let v4 = |a: u32| IpAddr::V4(Ipv4Addr::from(u32::from_be(a)));
+    let v6 = |a: [u8; 16]| IpAddr::V6(Ipv6Addr::from(a));
+    let mut out: Vec<(u32, IpAddr)> = Vec::new();
+    for af in [AF_INET, AF_INET6] {
+        if tcp {
+            // SAFETY: the sizing protocol of GetExtendedTcpTable.
+            let b = fetch(|p, n| unsafe { GetExtendedTcpTable(p, n, 0, af as u32, TCP_TABLE_OWNER_PID_LISTENER, 0) })?;
+            if af == AF_INET {
+                out.extend(rows::<MIB_TCPROW_OWNER_PID>(&b).iter().filter(|r| pport(r.dwLocalPort) == port).map(|r| (r.dwOwningPid, v4(r.dwLocalAddr))));
+            } else {
+                out.extend(rows::<MIB_TCP6ROW_OWNER_PID>(&b).iter().filter(|r| pport(r.dwLocalPort) == port).map(|r| (r.dwOwningPid, v6(r.ucLocalAddr))));
+            }
+        } else {
+            // SAFETY: the sizing protocol of GetExtendedUdpTable.
+            let b = fetch(|p, n| unsafe { GetExtendedUdpTable(p, n, 0, af as u32, UDP_TABLE_OWNER_PID, 0) })?;
+            if af == AF_INET {
+                out.extend(rows::<MIB_UDPROW_OWNER_PID>(&b).iter().filter(|r| pport(r.dwLocalPort) == port).map(|r| (r.dwOwningPid, v4(r.dwLocalAddr))));
+            } else {
+                out.extend(rows::<MIB_UDP6ROW_OWNER_PID>(&b).iter().filter(|r| pport(r.dwLocalPort) == port).map(|r| (r.dwOwningPid, v6(r.ucLocalAddr))));
+            }
+        }
+    }
+    out.dedup();
+    Some(out)
+}
+
 // ---------- the adapters' addresses ----------
 
 /// One address of an adapter that is up.

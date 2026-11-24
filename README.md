@@ -40,6 +40,130 @@ fetches the signed release list from getvibeware.com to compare your copy with t
 release. To check the installer's code signature, Windows itself may fetch certificates from
 Windows Update and Certum (who issued the certificate).
 
+## From a script or an AI agent
+
+`VibeServe-cli.exe`, installed beside `VibeServe.exe` (by default in
+`%LOCALAPPDATA%\Programs\VibeServe`), is VibeServe for scripts and AI agents: a console program
+that answers with one JSON document on stdout (exit code 0 done, 1 not done, 2 wrong command
+line), so `$x = & VibeServe-cli.exe status` in PowerShell waits for it and captures the answer.
+`VibeServe-cli.exe help` describes every command, option, field and error code, so an agent that
+has never seen VibeServe can use it from that alone. Every answer says whether the command line
+ran `elevated` (it never elevates itself, and needs no admin rights for anything). `--out
+<file.json>` also writes the document to a file, on every outcome but a wrong command line; it is
+refused before any work when its name does not end in `.json`, when its folder does not exist,
+when it would land in VibeServe's own data folders, the root folder or the log folder (an output
+in the root would be served to the network), elevated also in Windows, Program Files or a Startup
+folder, or when a file is already there (unless `--overwrite`). A refusal carries a word in
+`error.state`, never advice.
+
+It never serves. It makes, binds and listens on no socket, sends nothing over the network and
+asks the window nothing: it reads what the window left. Turning the servers on, the write
+switches, ports and addresses, the firewall rule (and its prompt), the root and log folders, and
+the window's live syslog table, TFTP and HTTP logs stay in the window.
+
+| Command | What it does |
+|---|---|
+| `help` | Every command, option, default, example and result field |
+| `version` | The app, its version, the contract version (2) and `elevated` |
+| `status [--limit 31] [--private]` | Whether the window is serving now and on what (which of its processes hold the TFTP, syslog and HTTP ports, on which addresses, from Windows' own tables), what Windows Firewall lets in for `VibeServe.exe` (the window's own judgement, `reach`, and whether its rule is active), the root folder and whether it can be served, and the syslog files; global IPv6 addresses masked unless `--private` |
+| `path <request> [--limit 100]` | What a device asking for that name would get, by TFTP and by HTTP: resolved under the root by the servers' own validator and open, never leaving it; a file's size, time and type, or a folder's listing, never a byte of content |
+| `syslog [--day 2026-11-23 \| --since 22:00] [--severity warning] [--source 10.0.0.1] [--match text] [--limit 50] [--full] [--max 110s]` | The syslog files the window wrote, newest first, filtered as its syslog tab filters, repeats from one source collapsed to one row with a count |
+
+The root and the log folder come from the window's settings, never from an argument; one you
+saved on a network share is read there because you saved it. `path` takes the name as a TFTP
+client sends it, or an HTTP path with its %-escapes decoded; a link (symbolic link or junction) on
+the way is named and never followed, and a file kept only in the cloud is never opened. Syslog
+lines are written by anyone on your network (one UDP packet with any source address is a line):
+every field is given as the window stored it (control characters as `\xNN`, never decoded; any
+invisible character, such as a bidi override or a zero-width space, written as `\u{202e}` with
+`escaped: true`, so nothing hides), capped (message 512 characters, 8 192 with `--full`), UDP rows are marked `spoofable`,
+and `summary` speaks only in counts, times, severities and source addresses. A log holds whatever
+your devices sent, passwords in config dumps included. It reads at most 2 GiB per call and stops at
+`--max` (110 s by default; then `partial`, with what was read), and only what the window logged to file: Log to file is
+off by default.
+
+A real run against a test folder (its path shortened), trimmed where it says `...`:
+
+```text
+> VibeServe-cli.exe path /c9300-universalk9.bin
+{
+  "app": "vibeserve",
+  "version": "0.1.0-preview",
+  "contract": 2,
+  "elevated": false,
+  "command": "path",
+  "ok": true,
+  "result": {
+    "summary": "A file of 1.0 MB, served by TFTP and by HTTP.",
+    "request": "/c9300-universalk9.bin",
+    "name": "/c9300-universalk9.bin",
+    "refused": null,
+    "root": {
+      "path": "C:\\Users\\me\\VibeServe",
+      "saved": true,
+      "on_share": false,
+      "state": "ok",
+      "detail": null
+    },
+    "found": {
+      "kind": "file",
+      "bytes": 1150000,
+      "modified": "2026-11-24T13:09:30.739+01:00"
+    },
+    "miss": null,
+    "miss_detail": null,
+    "tftp": {
+      "answer": "served",
+      "why": null
+    },
+    "http": {
+      "answer": "served",
+      "why": null,
+      "type": "application/octet-stream",
+      "download": true
+    }
+  }
+}
+
+> VibeServe-cli.exe syslog
+{
+  ...
+  "result": {
+    "summary": "1 000 006 messages in the last 24 hours from 4 sources (10.0.0.66, 10.0.0.2, 10.0.0.3, ...), received between 2026-11-23 22:00 and 2026-11-24 12:39; 1 000 003 at warning or worse. 7 rows after repeats were collapsed; 7 listed.",
+    ...
+    "rows": [
+      ...
+      {
+        "first": "2026-11-23T22:00:00.000+01:00",
+        "last": "2026-11-23T22:01:39.999+01:00",
+        "count": 1000000,
+        "source": "10.0.0.66",
+        "transport": "udp",
+        "spoofable": true,
+        "facility": "user",
+        "severity": "warning",
+        "device_time": "",
+        "host": "",
+        "app": "flood",
+        "procid": "",
+        "msgid": "",
+        "sd": "",
+        "message": "same text every time",
+        "cut": [],
+        "escaped": false
+      }
+    ],
+    "rows_total": 7,
+    "more": false,
+    ...
+  }
+}
+```
+
+It never opens a window or a dialog, never asks for administrator rights, never changes the
+window's settings, firewall rules or files, never starts a program and never checks for updates.
+`VibeServe.exe` itself is unchanged.
+
 ## Download
 
 Get the installer from [Releases](https://github.com/tedkj/vibeserve/releases) or

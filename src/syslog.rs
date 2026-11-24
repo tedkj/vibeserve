@@ -1023,6 +1023,54 @@ pub fn file_line(m: &Message, raw: &[u8]) -> String {
     s
 }
 
+/// One line of a log file read back as `file_line` wrote it, nothing changed: the window's own
+/// fields (when it was received, the source address, the protocol, facility.severity) checked
+/// and parsed, the message exactly as the file holds it. The `\xNN` escapes stay as written: a
+/// sender can write those four characters itself, so they are never decoded (the command line's
+/// `syslog`, src/cli.rs; `parse` splits the message into its fields as the window does).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLine<'a> {
+    /// Local time as written: `YYYY-MM-DD HH:MM:SS.mmm`.
+    pub received: &'a str,
+    pub source: std::net::IpAddr,
+    pub tcp: bool,
+    pub facility: u8,
+    pub severity: u8,
+    /// The message as received, with the window's escapes (and its " [cut at 64 KiB]" note when
+    /// it wrote one, which a sender can write too: never taken out).
+    pub message: &'a str,
+}
+
+/// A line of a log file (without its line end; a trailing CR is taken off) as the window writes
+/// it, or None: a line the window did not write in its form (a torn last line, a file of another
+/// kind). The window escapes every control character in the message, so a message that holds one
+/// raw is not its line either.
+pub fn read_file_line(line: &str) -> Option<FileLine<'_>> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut parts = line.splitn(5, '\t');
+    let (received, source, proto, level, message) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    // 2026-10-22 14:03:07.123
+    let shape = received.len() == 23 && received.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        10 => b == b' ',
+        13 | 16 => b == b':',
+        19 => b == b'.',
+        _ => b.is_ascii_digit(),
+    });
+    if !shape || message.chars().any(char::is_control) {
+        return None;
+    }
+    let tcp = match proto {
+        "udp" => false,
+        "tcp" => true,
+        _ => return None,
+    };
+    let (f, s) = level.split_once('.')?;
+    let facility = FACILITIES.iter().position(|n| *n == f)? as u8;
+    let severity = SEVERITIES.iter().position(|n| *n == s)? as u8;
+    Some(FileLine { received, source: source.parse().ok()?, tcp, facility, severity, message })
+}
+
 /// What the file writer reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileState {

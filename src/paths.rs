@@ -393,6 +393,44 @@ fn none_hidden(root: &[u16], fin: &[u16]) -> bool {
     true
 }
 
+/// Why a root folder could not be opened (`Root::open_why`); `words` says it as the window does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootError {
+    /// It could not be made (Windows' words).
+    NotMade(String),
+    NotThere,
+    Denied,
+    /// It could not be opened otherwise (Windows' words).
+    NotOpened(String),
+    /// Opened, it could not be read (Windows' words).
+    NotRead(String),
+    /// A file, not a folder.
+    File,
+    /// A whole drive or network share (SEC-Serve-1).
+    WholeDrive,
+    /// A user's profile folder.
+    Profile,
+    /// A folder that holds a user's profile folder.
+    HoldsProfile,
+}
+
+impl RootError {
+    /// The window's sentence, with the folder as shown.
+    pub fn words(&self, shown: &str) -> String {
+        match self {
+            RootError::NotMade(e) => format!("The root folder {shown} could not be made: {e}"),
+            RootError::NotThere => format!("The root folder {shown} is not there."),
+            RootError::Denied => format!("Windows refused to open the root folder {shown}."),
+            RootError::NotOpened(e) => format!("The root folder {shown} could not be opened: {e}"),
+            RootError::NotRead(e) => format!("The root folder {shown} could not be read: {e}"),
+            RootError::File => format!("The root {shown} is a file, not a folder."),
+            RootError::WholeDrive => format!("VibeServe never shares a whole drive or network share ({shown}): pick a folder in it."),
+            RootError::Profile => format!("VibeServe never shares a whole user folder ({shown}): pick a folder in it."),
+            RootError::HoldsProfile => format!("VibeServe never shares a folder that holds a user folder ({shown}): pick a folder inside a user folder, or elsewhere."),
+        }
+    }
+}
+
 /// The root folder, held open (read, write and delete shared, so the user can still rename or
 /// remove it; its final path follows a rename).
 pub struct Root {
@@ -412,35 +450,41 @@ const CREATE_NEW: u32 = 1;
 impl Root {
     /// Open the root folder, creating it (and its parents) first when `create` is set. It must
     /// be a folder, and neither a whole volume nor any of `profiles` nor a folder that holds one.
+    /// Why not, in the window's words (`open_why` says it as a `RootError`).
     pub fn open(path: &Path, create_it: bool, profiles: &[PathBuf]) -> Result<Root, String> {
+        Root::open_why(path, create_it, profiles).map_err(|e| e.words(&crate::text::clean_path(path)))
+    }
+
+    /// `open`, with why not as a `RootError`: the command line's `status` and `path`
+    /// (src/cli.rs) say it as a code, `open` words it for the window.
+    pub fn open_why(path: &Path, create_it: bool, profiles: &[PathBuf]) -> Result<Root, RootError> {
         use std::os::windows::ffi::OsStrExt;
-        let shown = crate::text::clean_path(path);
         if create_it && let Err(e) = std::fs::create_dir_all(path) {
-            return Err(format!("The root folder {shown} could not be made: {e}"));
+            return Err(RootError::NotMade(e.to_string()));
         }
         let units: Vec<u16> = path.as_os_str().encode_wide().collect();
         let dir = create(&units, FILE_READ_ATTRIBUTES | SYNCHRONIZE | 0x1 /* FILE_LIST_DIRECTORY */, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS).map_err(|e| match miss_of(&e) {
-            Miss::NotFound => format!("The root folder {shown} is not there."),
-            Miss::Denied => format!("Windows refused to open the root folder {shown}."),
-            _ => format!("The root folder {shown} could not be opened: {e}"),
+            Miss::NotFound => RootError::NotThere,
+            Miss::Denied => RootError::Denied,
+            _ => RootError::NotOpened(e.to_string()),
         })?;
-        let info = file_info(&dir).map_err(|e| format!("The root folder {shown} could not be read: {e}"))?;
+        let info = file_info(&dir).map_err(|e| RootError::NotRead(e.to_string()))?;
         if info.attributes & DIRECTORY == 0 {
-            return Err(format!("The root {shown} is a file, not a folder."));
+            return Err(RootError::File);
         }
         // SEC-Serve-1 (Ted, 2026-10-28): never a whole drive or share, never the profile itself.
         // Judged by where the handle really is (Windows resolves junctions, symlinks, subst
         // drives, 8.3 names, case, `.`, `..` and separators), never by the spelling.
-        let fin = final_path(&dir).map_err(|e| format!("The root folder {shown} could not be read: {e}"))?;
+        let fin = final_path(&dir).map_err(|e| RootError::NotRead(e.to_string()))?;
         if volume_root(&fin) || at_volume_root(&dir) {
-            return Err(format!("VibeServe never shares a whole drive or network share ({shown}): pick a folder in it."));
+            return Err(RootError::WholeDrive);
         }
         // Never a user's profile folder, nor a folder one lies inside (`C:\Users`): RIN1-1/2.
         let id = handle_id(&dir);
         for p in profiles {
             match holds_profile(&fin, id, p) {
-                Some(Holds::Profile) => return Err(format!("VibeServe never shares a whole user folder ({shown}): pick a folder in it.")),
-                Some(Holds::Parent) => return Err(format!("VibeServe never shares a folder that holds a user folder ({shown}): pick a folder inside a user folder, or elsewhere.")),
+                Some(Holds::Profile) => return Err(RootError::Profile),
+                Some(Holds::Parent) => return Err(RootError::HoldsProfile),
                 None => {}
             }
         }

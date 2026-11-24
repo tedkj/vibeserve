@@ -535,6 +535,68 @@ pub fn allowed_already(rules: &[Rule], exe: &Path, port: u16, protocol: i32, act
     })
 }
 
+// ---------- what a server needs of the firewall (pure) ----------
+// The window's judgement (the controller's), here so the command line (src/cli.rs) gives the
+// window's own answer for a server, word for word the same rule.
+
+/// The firewall's state as read: its status and every rule, or why it could not be read.
+pub type FwRead = Result<(Status, Vec<Rule>), String>;
+
+/// What a server needs of the firewall.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// Loopback: nobody else can reach it anyway.
+    Nothing,
+    Reading,
+    ReadFailed(String),
+    Off,
+    BlockAll,
+    /// A rule of the user's already lets it in.
+    Covered,
+    /// No Private network is active: VibeServe's rule would not apply (SEC-Serve-1).
+    Public,
+    Rule,
+}
+
+/// The (TCP?, port) pairs a server of `k` listens on.
+pub fn ports_for(k: crate::activity::Kind, port: Option<u16>, udp: bool, tcp: bool) -> Vec<(bool, u16)> {
+    use crate::activity::Kind;
+    let Some(p) = port else { return Vec::new() };
+    match k {
+        Kind::Tftp => vec![(false, p)],
+        Kind::Http => vec![(true, p)],
+        Kind::Syslog => [(false, udp), (true, tcp)].into_iter().filter(|(_, on)| *on).map(|(t, _)| (t, p)).collect(),
+    }
+}
+
+/// What a server beyond this PC on `ports` needs of the firewall, on `read`.
+pub fn need_of(read: Option<&FwRead>, exe: &Path, ports: &[(bool, u16)]) -> Need {
+    match read {
+        None => Need::Reading,
+        Some(Err(e)) => Need::ReadFailed(e.clone()),
+        Some(Ok((st, rules))) => {
+            // SEC-Serve-1: VibeServe shares on Private networks only, so there a rule of the
+            // user's for Private is enough; with no Private network no rule would apply.
+            let private = st.active & PRIVATE != 0;
+            let profiles = if private { PRIVATE } else { st.active };
+            let covered = st.enabled && !st.block_all && !ports.is_empty() && ports.iter().all(|(tcp, p)| allowed_already(rules, exe, *p, if *tcp { 6 } else { 17 }, profiles));
+            if !private && !covered {
+                // RIN1-3: then the servers listen on this PC only (`PC_ONLY`), whatever the
+                // firewall's state, a rule left by a crash or Windows' own prompt.
+                Need::Public
+            } else if !st.enabled {
+                Need::Off
+            } else if st.block_all {
+                Need::BlockAll
+            } else if covered {
+                Need::Covered
+            } else {
+                Need::Rule
+            }
+        }
+    }
+}
+
 // ---------- changing (admin) ----------
 
 /// Which server a rule is for (the helper takes only these words from the pipe).

@@ -13,8 +13,9 @@
 use crate::check::{File, Hash, Local, Sig, Signer};
 use std::path::Path;
 
-/// This copy's files: the exe at `exe` (`own_exe`) and, when installed, `uninstall.exe` beside
-/// it; and whether the exe there is still the one this process started from (FED3). `started` is
+/// This copy's files: the exe at `exe` (`own_exe`) and, when installed, `uninstall.exe` and
+/// `VibeServe-cli.exe` beside it (the command line counts only where the release list names it);
+/// and whether the exe there is still the one this process started from (FED3). `started` is
 /// that file's identity as the process started (`exe_identity`, taken in `Services::system` and
 /// handed to every check), an input so a test can swap the file under it (review RVD7). The
 /// identity is read again after the files are hashed: an install that lands while they are read
@@ -23,6 +24,7 @@ pub fn inspect_from(started: Option<(u32, u64)>, exe: &Path, installed: bool) ->
     let mut files = vec![(crate::check::EXE, exe.to_path_buf())];
     if installed && let Some(dir) = exe.parent() {
         files.push((crate::check::UNINSTALLER, dir.join(crate::check::UNINSTALLER)));
+        files.push((crate::check::CLI, dir.join(crate::check::CLI)));
     }
     let before = identity(exe);
     let files = files.into_iter().map(|(name, path)| File { name: name.into(), sig: signature(&path), hash: sha256_file(&path) }).collect();
