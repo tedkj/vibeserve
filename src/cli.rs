@@ -123,7 +123,7 @@ const STATUS: Cmd = Cmd {
         core::private("Show global IPv6 addresses whole (the window's saved address to listen on, and the addresses that hold its ports). Without it they are masked by the family's rule: the provider's first 32 bits kept, the rest x."),
     ],
     examples: &["status", "status --limit 7 --out status.json", "status --private"],
-    result: "summary (counts and words only: whether the window runs, which servers it serves on what, the firewall's reach for each, whether the root can be served, how many syslog files; never a path or a name), settings (prefs.json read, missing, damaged or unreadable: missing, damaged and unreadable are all the window's defaults, as the window itself then uses them), window { exe (VibeServe.exe beside this exe, whose processes and firewall rules count: null when it is not there), running (null: the process list could not be read), processes [ { pid, started } ] }, servers [ { server (tftp, syslog or http), port, bind (the address saved in the window: all, or one address; a global IPv6 address masked without --private), protocols [ udp | tcp ], serving (one of the window's processes holds the port now), listening, held_by [ { protocol, pid, process, address, window } ] (every process holding the port, the window's or another program's; a global IPv6 address masked without --private), held_by_total, reach (what Windows Firewall lets in for the window's exe on this server's ports, the window's own words as codes), rule_active (an enabled rule VibeServe added for this port, whose window still runs) } ], firewall { read, error (why not, Windows' words; null when read), enabled, block_all, profiles [ Domain | Private | Public ], private, vibeserve_rules [ { protocol, ports, enabled, private_only, owner_running } ], stale_rules (VibeServe's rules whose window is gone: a crash left them), block_rules (inbound block rules for the window's exe, which beat every allow rule) }, root { path, saved (false: the default, %USERPROFILE%\\VibeServe), on_share (a network share, or a drive letter mapped to one), state (root_state_values), detail (Windows' words for unreadable) }, log { to_file (Log to file is on in the window: it writes only while syslog runs), folder, saved (false: the app's own folder), on_share, state (log_state_values), files [ { day, file, bytes, modified, online_only } ], files_total, more, links_skipped, names_skipped (files named like a day file whose date does not exist or is after tomorrow: none the window wrote, never read) }, withheld (global_ipv6, without --private).",
+    result: "summary (counts and words only: whether the window runs, which servers it serves on what, the firewall's reach for each, whether the root can be served, how many syslog files; never a path or a name), settings (prefs.json read, missing, damaged or unreadable: missing, damaged and unreadable are all the window's defaults, as the window itself then uses them), window { exe (VibeServe.exe beside this exe, whose processes and firewall rules count: null when it is not there), running (null: the process list could not be read, or none was found while one of its name was not checked), processes [ { pid, started } ], not_checked (processes of its name whose image was not opened to check it: one run from a share or a device, or with a link at or on the way to it; never counted as the window) }, servers [ { server (tftp, syslog or http), port, bind (the address saved in the window: all, or one address; a global IPv6 address masked without --private), protocols [ udp | tcp ], serving (one of the window's processes holds the port now), listening, held_by [ { protocol, pid, process, address, window } ] (every process holding the port, the window's or another program's; a global IPv6 address masked without --private), held_by_total, reach (what Windows Firewall lets in for the window's exe on this server's ports, the window's own words as codes), rule_active (an enabled rule VibeServe added for this port, whose window still runs) } ], firewall { read, error (why not, Windows' words; null when read), enabled, block_all, profiles [ Domain | Private | Public ], private, vibeserve_rules [ { protocol, ports, enabled, private_only, owner_running } ], stale_rules (VibeServe's rules whose window is gone: a crash left them), block_rules (inbound block rules for the window's exe, which beat every allow rule) }, root { path, saved (false: the default, %USERPROFILE%\\VibeServe), on_share (a network share, or a drive letter mapped to one), state (root_state_values), detail (Windows' words for unreadable) }, log { to_file (Log to file is on in the window: it writes only while syslog runs), folder, saved (false: the app's own folder), on_share, state (log_state_values), files [ { day, file, bytes, modified, online_only } ], files_total, more, links_skipped, names_skipped (files named like a day file whose date does not exist or is after tomorrow: none the window wrote, never read) }, withheld (global_ipv6, without --private).",
     values: &[("reach", REACH_VALUES), ("listening", LISTENING_VALUES), ("settings", SETTINGS_VALUES), ("root_state", ROOT_VALUES), ("log_state", LOG_VALUES)],
     ..Cmd::EMPTY
 };
@@ -201,8 +201,9 @@ pub type WriteFn = Box<core::Writer>;
 /// local: no packet leaves, and nothing is changed.
 pub trait System {
     /// The processes whose image is `exe` (the path as Windows writes it, case-blind): each one's
-    /// id and start time (FILETIME). None: the process list could not be read.
-    fn processes_of(&self, exe: &Path) -> Option<Vec<(u32, u64)>>;
+    /// id and start time (FILETIME), and how many of its file name were not checked. None: the
+    /// process list could not be read.
+    fn processes_of(&self, exe: &Path) -> Option<Procs>;
     /// Who holds `port` (TCP listening, or UDP), on which local address (`listen::listeners`).
     fn listeners(&self, tcp: bool, port: u16) -> Option<Vec<(u32, IpAddr)>>;
     /// A process's exe file name, cleaned; empty when Windows would not say.
@@ -213,11 +214,23 @@ pub trait System {
     fn alive(&self, o: firewall::Owner) -> bool;
 }
 
+/// The window's processes as `status` finds them (`System::processes_of`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Procs {
+    /// Each one's id and start time (FILETIME).
+    pub found: Vec<(u32, u64)>,
+    /// Processes of the window's file name whose image could not be checked without following
+    /// something (B-Serve-1): an image path the path rule refuses with no server known (a share, a
+    /// device), or a link, folder or device at it or on its way. Never opened, never counted as
+    /// the window.
+    pub not_checked: usize,
+}
+
 /// The real tables.
 pub struct Windows;
 
 impl System for Windows {
-    fn processes_of(&self, exe: &Path) -> Option<Vec<(u32, u64)>> {
+    fn processes_of(&self, exe: &Path) -> Option<Procs> {
         processes_of(exe)
     }
     fn listeners(&self, tcp: bool, port: u16) -> Option<Vec<(u32, IpAddr)>> {
@@ -344,22 +357,30 @@ fn window_exe() -> Option<PathBuf> {
 /// index), opened for its attributes only. None when it cannot be opened.
 fn final_and_id(p: &Path) -> Option<(PathBuf, (u32, u64))> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING};
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
     let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: a NUL-ended path, attributes only; closed below.
+    // SAFETY: a NUL-ended path, attributes only; owned by the File below, which closes it.
     let h = unsafe { CreateFileW(w.as_ptr(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
     if h == INVALID_HANDLE_VALUE {
         return None;
     }
+    // SAFETY: a handle just opened, owned by nothing else.
+    final_and_id_of(&unsafe { std::fs::File::from_raw_handle(h as _) })
+}
+
+/// `final_and_id` of a file already open (its handle asked; nothing opened by name).
+fn final_and_id_of(f: &std::fs::File) -> Option<(PathBuf, (u32, u64))> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, GetFinalPathNameByHandleW};
+    let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
     let mut buf = vec![0u16; 32_768];
     // SAFETY: the open handle and a buffer of the length given.
     let n = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
     // SAFETY: the open handle and a zeroed struct it fills.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandle(h, &mut info) } != 0;
-    // SAFETY: the handle opened above, closed once.
-    unsafe { CloseHandle(h) };
     if n == 0 || n >= buf.len() || !ok {
         return None;
     }
@@ -456,11 +477,55 @@ fn path_key(p: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase()
 }
 
+/// What a process's image path says about whether it is the window's exe (`image_is`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Image {
+    Window,
+    Other,
+    /// Not checked: never opened, or refused as it was looked at (`Procs::not_checked`).
+    NotChecked,
+}
+
+/// Whether a process's image path is the window's exe (`want`: its final path as a key; `id`: its
+/// identity, when it could be opened), without following anything (B-Serve-1). The path goes
+/// through the path rule with no server known (a share or a device is never opened: not checked),
+/// is walked from its drive down by the guard (each step opened relative to the one above it, a
+/// junction onto a local disk judged by its target, nothing followed), and the file is opened by
+/// the folder's handle as itself (a link of any kind refused) and compared by identity. A path
+/// that is not there or may not be looked at (an exe renamed since it started, another user's
+/// folder) is compared by its text, as before; nothing was opened through it.
+fn image_is(image: &Path, want: &str, id: Option<(u32, u64)>) -> Image {
+    use guard::{ReadRefusal, WalkRefusal};
+    let by_text = || if path_key(image) == want { Image::Window } else { Image::Other };
+    let Ok(c) = guard::check_path(image, Path::new(""), &guard::NoPlaces) else { return Image::NotChecked };
+    let walked = match guard::walk(&c, guard::WalkRules { junctions: true, placeholder_folders: false }) {
+        Ok(w) => w,
+        Err(WalkRefusal::Missing { .. } | WalkRefusal::Os(5)) => return by_text(),
+        Err(_) => return Image::NotChecked,
+    };
+    let (Some(folder), Some(name)) = (walked.folder(), walked.names().last()) else { return Image::NotChecked };
+    if walked.is_folder() {
+        return Image::NotChecked;
+    }
+    let file = match guard::open_at(folder, name) {
+        Ok(f) => f,
+        Err(ReadRefusal::Missing | ReadRefusal::Io(_)) => return by_text(),
+        Err(_) => return Image::NotChecked,
+    };
+    match (final_and_id_of(&file), id) {
+        (Some((_, i)), Some(want_id)) => if i == want_id { Image::Window } else { Image::Other },
+        (Some((f, _)), None) => if path_key(&f) == want { Image::Window } else { Image::Other },
+        (None, _) => by_text(),
+    }
+}
+
 /// The processes whose image is `exe`: a snapshot of the process list (names only), then each
 /// one of that file name (or its 8.3 name) asked its full image path (query rights only) and start
 /// time. The image is the window's exe by file identity when it can be opened, by its normalised
-/// final path otherwise (review SERVE-N-5): a window started by any spelling is found.
-fn processes_of(exe: &Path) -> Option<Vec<(u32, u64)>> {
+/// final path otherwise (review SERVE-N-5): a window started by any spelling is found. An image
+/// path is opened only through the guard, never followed (`image_is`): one on a share, or with a
+/// link in the way, is counted as not checked.
+fn processes_of(exe: &Path) -> Option<Procs> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
     let (fin, id) = match final_and_id(exe) {
@@ -469,28 +534,30 @@ fn processes_of(exe: &Path) -> Option<Vec<(u32, u64)>> {
     };
     let names: Vec<String> = [fin.file_name().map(|f| f.to_string_lossy().to_lowercase()), short_name(&fin)].into_iter().flatten().collect();
     let want = path_key(&fin);
-    let same = |image: &Path| match (final_and_id(image), id) {
-        (Some((_, i)), Some(want_id)) => i == want_id,
-        (Some((f, _)), None) => path_key(&f) == want,
-        (None, _) => path_key(image) == want,
-    };
     // SAFETY: a snapshot of the process list, closed below.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE {
         return None;
     }
-    let mut out = Vec::new();
+    let mut out = Procs::default();
     // SAFETY: a zeroed entry with its size set, as the calls want it.
     let mut e: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
     let mut ok = unsafe { Process32FirstW(snap, &mut e) } != 0;
-    while ok && out.len() < 64 {
+    while ok && out.found.len() < 64 {
         let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
         if names.contains(&String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase())
-            && image_path(e.th32ProcessID).is_some_and(|p| same(&p))
-            && let Some(t) = firewall::started(e.th32ProcessID)
+            && let Some(image) = image_path(e.th32ProcessID)
         {
-            out.push((e.th32ProcessID, t));
+            match image_is(&image, &want, id) {
+                Image::Window => {
+                    if let Some(t) = firewall::started(e.th32ProcessID) {
+                        out.found.push((e.th32ProcessID, t));
+                    }
+                }
+                Image::NotChecked => out.not_checked += 1,
+                Image::Other => {}
+            }
         }
         // SAFETY: the snapshot and the entry from above.
         ok = unsafe { Process32NextW(snap, &mut e) } != 0;
@@ -684,17 +751,17 @@ pub fn run(args: Vec<OsString>, services: impl FnOnce() -> Services) -> i32 {
 pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
     let write: &core::Writer = &*s.write;
     // Never written into: the app's own folders, and the folders the window serves and logs to
-    // (an output put in the root would be served to the network).
-    let (prefs, _) = read_prefs(s);
-    let (served, by_text) = served_folders(&prefs, s);
-    let mut own = vec![s.paths.config.clone(), s.paths.local_data.clone(), s.paths.default_root.clone()];
-    own.extend(served);
+    // (an output put in the root would be served to the network). Those saved folders are read
+    // from the settings and looked at only for a command that reads them anyway (status, path)
+    // or that writes an output (B-Serve-2): help, version and a syslog read without --out touch
+    // neither (a root saved on \\nas\pub is not contacted by help).
+    let (own, by_text) = protected_folders(s, needs_served(args));
     // A saved folder the path rule refuses is never opened: an output under its text is refused
     // by that text alone, before any work.
     if let Some(doc) = refused_by_text(args, &by_text, s) {
         return doc;
     }
-    let world = core::World { places: s, probe: &*s.probe, write, protected: Protected::new(own, s.protect_system), elevated: s.elevated, cwd: s.cwd.clone() };
+    let world = core::World { places: s, probe: &*s.probe, write, protected: Protected::from_checked(&own, s.protect_system), elevated: s.elevated, cwd: s.cwd.clone() };
     let now = (s.now_ms)();
     let prepare = |p: &core::Parsed| {
         // Live checks only: a panic on purpose, to see the hook answer (pe.rs). Never in a shipped
@@ -727,13 +794,42 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
     })
 }
 
+/// Whether the line is one that reads the window's saved folders anyway (`status`, `path`) or
+/// writes an output (`--out`): only then are those folders looked at to protect them. A line core
+/// refuses as wrong writes nothing and needs none.
+fn needs_served(args: &[OsString]) -> bool {
+    core::parse(&APP, args).is_ok_and(|p| matches!(p.name(), "status" | "path") || p.text("--out").is_some())
+}
+
+/// The folders no output goes into, each through the path rule (`Protected::from_checked`): the
+/// app's own (`config`, `local_data`, the default root), and with `served` the folders the window
+/// serves from and logs to (`served_folders`). A folder the path rule refuses is never opened and
+/// comes back in the second list, refused by its text (`refused_by_text`).
+fn protected_folders(s: &Services, served: bool) -> (Vec<Checked>, Vec<PathBuf>) {
+    let (mut own, mut by_text) = (Vec::new(), Vec::new());
+    for p in [&s.paths.config, &s.paths.local_data, &s.paths.default_root] {
+        match guard::check_path(p, &s.cwd, s) {
+            Ok(c) => own.push(c),
+            Err(_) => by_text.push(p.clone()),
+        }
+    }
+    if served {
+        let (prefs, _) = read_prefs(s);
+        let (c, t) = served_folders(&prefs, s);
+        own.extend(c);
+        by_text.extend(t);
+    }
+    (own, by_text)
+}
+
 /// The folders the window serves from and logs to, as it resolves them, for `--out`'s refusal
 /// (review SERVE-N-1, N-2). Each saved path goes through the path rule with the saved places
 /// first. One it takes is resolved as the window resolves it (a root that names a file means that
-/// file's folder, as the window serves it) and protected by identity and by text, the folder and the path
-/// as saved. One it refuses is never opened and comes back in the second list: an output under
-/// its text is refused by text (`refused_by_text`).
-fn served_folders(p: &crate::Prefs, s: &Services) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// file's folder, as the window serves it) and protected by identity and by text, the folder as
+/// checked (its verbatim form; the text compare reads it as written). One it refuses is never
+/// opened and comes back in the second list: an output under its text is refused by text
+/// (`refused_by_text`).
+fn served_folders(p: &crate::Prefs, s: &Services) -> (Vec<Checked>, Vec<PathBuf>) {
     let places = saved(p, s);
     let (mut own, mut by_text) = (Vec::new(), Vec::new());
     for (text, is_root) in [(&p.root, true), (&p.log_folder, false)].into_iter().filter_map(|(t, r)| Some((t.as_ref()?, r))) {
@@ -743,9 +839,9 @@ fn served_folders(p: &crate::Prefs, s: &Services) -> (Vec<PathBuf>, Vec<PathBuf>
                     && (s.probe)(&c) == Probe::File
                     && let Some(up) = c.parent()
                 {
-                    own.extend([up.as_path().to_path_buf(), up.shown()]);
+                    own.push(up);
                 }
-                own.extend([c.as_path().to_path_buf(), c.shown()]);
+                own.push(c);
             }
             Err(_) => by_text.push(PathBuf::from(text)),
         }
@@ -1085,12 +1181,15 @@ fn status_cmd(s: &Services, call: &Call) -> J {
     let (prefs, settings) = read_prefs(s);
     let private = call.parsed().flag("--private");
     // The window: its exe beside this one, and its processes now.
-    let procs = s.window_exe.as_ref().map(|e| s.sys.processes_of(e));
-    let pids: Vec<u32> = procs.iter().flatten().flatten().map(|(p, _)| *p).collect();
+    let procs = s.window_exe.as_ref().and_then(|e| s.sys.processes_of(e));
+    let pids: Vec<u32> = procs.iter().flat_map(|p| &p.found).map(|(p, _)| *p).collect();
+    // None of its processes found while some of its file name could not be checked: not known.
     let running = match &procs {
-        Some(Some(v)) => Some(!v.is_empty()),
-        _ => None,
+        Some(p) if p.found.is_empty() && p.not_checked > 0 => None,
+        Some(p) => Some(!p.found.is_empty()),
+        None => None,
     };
+    let not_checked = procs.as_ref().map(|p| p.not_checked);
     let fw = s.sys.firewall();
     // The servers.
     let mut servers = Vec::new();
@@ -1164,6 +1263,7 @@ fn status_cmd(s: &Services, call: &Call) -> J {
     // The summary: counts and words only.
     let mut sum = match running {
         None if s.window_exe.is_none() => "VibeServe.exe is not beside this command line, so whether the window runs is not known".to_string(),
+        None if not_checked.is_some_and(|n| n > 0) => "Whether the VibeServe window runs is not known: a process of its name runs from a place that was not opened to check it".to_string(),
         None => "Whether the VibeServe window runs could not be read".to_string(),
         Some(false) => "The VibeServe window is not running: nothing is served".to_string(),
         Some(true) if words.is_empty() => "The VibeServe window is running and serves nothing".to_string(),
@@ -1183,7 +1283,7 @@ fn status_cmd(s: &Services, call: &Call) -> J {
     if settings != "read" && settings != "missing" {
         sum.push_str(" The settings file could not be used, so the window uses its defaults.");
     }
-    let processes: Vec<J> = procs.iter().flatten().flatten().map(|(pid, t)| obj! { "pid" => *pid, "started" => ft_rfc3339(*t) }).collect();
+    let processes: Vec<J> = procs.iter().flat_map(|p| &p.found).map(|(pid, t)| obj! { "pid" => *pid, "started" => ft_rfc3339(*t) }).collect();
     let mut log_json = obj! {
         "to_file" => log.to_file, "folder" => log.folder.clone(), "saved" => log.saved, "on_share" => log.on_share, "state" => log.state,
     };
@@ -1197,7 +1297,7 @@ fn status_cmd(s: &Services, call: &Call) -> J {
         sum,
         vec![
             ("settings", J::from(settings)),
-            ("window", obj! { "exe" => s.window_exe.as_ref().map(|e| e.to_string_lossy().into_owned()), "running" => running, "processes" => processes }),
+            ("window", obj! { "exe" => s.window_exe.as_ref().map(|e| e.to_string_lossy().into_owned()), "running" => running, "processes" => processes, "not_checked" => not_checked }),
             ("servers", J::Arr(servers)),
             ("firewall", firewall_json),
             ("root", root.json()),
@@ -1428,6 +1528,9 @@ fn path_cmd(request: &str, s: &Services, call: &Call) -> J {
                 match m {
                     Miss::NotFound => "Nothing: no such file or folder in the root (or a hidden or system one, which the servers treat as not there).",
                     Miss::Outside => "Nothing: that name leads out of the root, which the servers refuse.",
+                    // The servers' own open shares reading and deleting, not writing (D-Serve-1):
+                    // a file another program has open for writing is busy, not refused for good.
+                    Miss::Busy => "Nothing now: the file is busy (another program has it open for writing), so the servers cannot open it until that program lets go.",
                     _ => "Nothing: Windows did not let the servers open it.",
                 },
                 rest,

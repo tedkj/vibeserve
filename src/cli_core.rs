@@ -132,8 +132,22 @@
 //! own). A panic's sentence is the app's (`App.internal`). A usage example of a whole app follows
 //! the header, as a plain comment (no doc test, no code fence in src/).
 //!
+//! More shared words and shapes, so no app writes its own: `role_refusal` (a path refused in the
+//! words of a source or a destination; `path_refusal` keeps an output file's) and
+//! `holds_own_refusal` (a destination that holds the app's own folders); `put_list_by` (a list cut
+//! by another declared number option, `--top`, `--files`) and `put_list_at` (a list inside a nested
+//! object, `more` on the result); `runs_summary` / `runs_result` (`runs`' "N runs; the newest M
+//! listed, K of them going on", files skipped counted apart); `started`, `process_started`,
+//! `same_process` and `parse_rfc3339` (F26: a process is its pid and its start, RFC 3339 with
+//! milliseconds, read back by the same rule).
+//!
+//! The standard dev-home proof, before any other live command of a dev-hooks build: the exe
+//! contains the text `VIBE<NAME>_DEV_HOME`, and `version --out <devhome>\local\probe.json` is
+//! refused with `error.state` `own_folder` (the dev home is one of the app's own folders).
+//!
 //! Builds with edition 2024 and Rust 1.88 or newer (let chains), std, serde, serde_json and
-//! windows-sys 0.61 with Win32_Foundation and Win32_System_Time, beside what `cli_guard` needs.
+//! windows-sys 0.61 with Win32_Foundation, Win32_System_Time and Win32_System_Threading, beside
+//! what `cli_guard` needs (which has Win32_System_Threading too).
 
 // An app in a few lines (not compiled): one plain command, one with an output file of its own
 // ending, one that can be started, and the internal command of its background copy.
@@ -1449,6 +1463,45 @@ pub fn put_list(result: &mut J, p: &Parsed, name: &str, items: Vec<J>) {
     result.set("more", before || cut);
 }
 
+/// `put_list` for a list capped by another declared number option (`--top`, `--files`, or
+/// `--limit` itself), named by `cap`: the same keys, `<name>`, `<name>_total` and `more`. A `cap`
+/// that is not a declared number option of the command, or that has neither a value nor a
+/// default, is a bug in every build (a panic: the `internal` document).
+pub fn put_list_by(result: &mut J, p: &Parsed, cap: &str, name: &str, items: Vec<J>) {
+    let (kept, total, cut) = cut_by(p, cap, items);
+    let before = matches!(result.get("more"), Some(J::Bool(true)));
+    result.set(name, J::Arr(kept));
+    result.set(&format!("{name}_total"), total);
+    result.set("more", before || cut);
+}
+
+/// `put_list_by` for a list inside a nested object of the result (`undo { items, items_total }`):
+/// `<name>` and `<name>_total` go into the object at the result's key `at` (made, empty, at the
+/// end when missing); `more` goes on the result itself, so one `more` says whether this or any
+/// other list was cut.
+pub fn put_list_at(result: &mut J, at: &str, p: &Parsed, cap: &str, name: &str, items: Vec<J>) {
+    let (kept, total, cut) = cut_by(p, cap, items);
+    let before = matches!(result.get("more"), Some(J::Bool(true)));
+    if !matches!(result.get(at), Some(J::Obj(_))) {
+        result.set(at, J::Obj(Vec::new()));
+    }
+    if let J::Obj(v) = result
+        && let Some((_, inner)) = v.iter_mut().find(|(k, _)| k == at)
+    {
+        inner.set(name, J::Arr(kept));
+        inner.set(&format!("{name}_total"), total);
+    }
+    result.set("more", before || cut);
+}
+
+/// The list cut at the value of the number option `cap` (`put_list_by`).
+fn cut_by(p: &Parsed, cap: &str, items: Vec<J>) -> (Vec<J>, u64, bool) {
+    assert!(p.declared(cap).is_some_and(|o| matches!(o.ty, Type::Number { .. })), "put_list_by: {} declares no number option {cap}", p.name());
+    let n = p.number(cap);
+    assert!(n.is_some(), "put_list_by: {cap} of {} has no value and no default", p.name());
+    cap_list(items, n.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
 /// `withheld` (F10): the fields left out without `--private` (none when it was given).
 pub fn withheld(private: bool, fields: &[&str]) -> J {
     J::Arr(if private { Vec::new() } else { fields.iter().map(|f| J::from(*f)).collect() })
@@ -1737,6 +1790,42 @@ pub fn file_refusal(app: &App, option: &str, allowed: &[&str], given: &Path, r: 
 /// refusals.
 pub fn path_refusal(app: &App, label: &str, given: &Path, r: Refusal) -> Failure {
     file_refusal(app, label, &[], given, r)
+}
+
+/// Which side of a command a path argument is on, for `role_refusal`'s words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathRole {
+    /// Read or looked at: a source, a folder to scan, a file read as input.
+    Input,
+    /// Written into: a destination folder the command makes things in.
+    Destination,
+}
+
+/// `path_refusal` in the words of the path's role (`path_refusal` says an output file's): a
+/// source or a destination folder. The same code (`refused`), the guard's word, the path as given;
+/// only the sentences that differ by role differ ("The source path could not be opened to tell
+/// what is there, so nothing was done."). The words of a path refused by its text are
+/// `path_refusal`'s.
+pub fn role_refusal(app: &App, role: PathRole, label: &str, given: &Path, r: Refusal) -> Failure {
+    let t = app.title;
+    let says = match (role, r) {
+        (PathRole::Input, Refusal::NoFolder) => "is not there".to_string(),
+        (PathRole::Input, Refusal::UnknownFolder) => "could not be opened to tell what is there".to_string(),
+        (PathRole::Input, Refusal::Exists) => "already has something at it".to_string(),
+        (PathRole::Input, Refusal::SystemFolder) => "is inside Windows, Program Files or a Startup folder".to_string(),
+        (PathRole::Destination, Refusal::NoFolder) => "is a folder that does not exist".to_string(),
+        (PathRole::Destination, Refusal::Exists) => "already has something at it".to_string(),
+        (_, Refusal::IsFolder) => "is a folder where a file is needed".to_string(),
+        (_, Refusal::OwnFolder) => format!("is inside {t}'s own folders"),
+        _ => return path_refusal(app, label, given, r),
+    };
+    Failure::refused(format!("The {label} path {says}, so nothing was done."), r.word()).with_path(given)
+}
+
+/// A destination that HOLDS the app's own folders (a drive's root, a profile folder), for an app
+/// that refuses one (`cli_guard::contains`): `refused`, `own_folder`, the path as given.
+pub fn holds_own_refusal(app: &App, label: &str, given: &Path) -> Failure {
+    Failure::refused(format!("The {label} path holds {}'s own folders, so nothing was done.", app.title), Refusal::OwnFolder.word()).with_path(given)
 }
 
 /// An output file that could not be written at the end.
@@ -2750,4 +2839,125 @@ pub fn clean_name(name: &str, max: usize) -> String {
         }
     }
     kept.into_iter().collect()
+}
+
+/// `runs`' summary in the family's words: `seen` every file the runs listing counted (the files
+/// it skipped included: `cli_runs`' `Listing.total`), `skipped` those that were not this app's run
+/// files, `listed` the rows kept, `going` the listed runs going on (`going && !stale`). The runs
+/// counted are `seen - skipped`: "There are no runs.", "No runs listed, 2 files skipped (not
+/// VibeX run files).", "3 runs; the newest 2 listed, 1 of them going on."
+pub fn runs_summary(app: &App, seen: usize, skipped: usize, listed: usize, going: usize) -> String {
+    let t = app.title;
+    let skipped_text = match skipped {
+        0 => String::new(),
+        1 => format!(", 1 file skipped (not a {t} run file)"),
+        k => format!(", {k} files skipped (not {t} run files)"),
+    };
+    match (seen.saturating_sub(skipped), listed, skipped) {
+        (0, _, 0) => "There are no runs.".to_string(),
+        (_, 0, _) => format!("No runs listed{skipped_text}."),
+        (n, l, _) => format!("{n} run{}; the newest {l} listed, {going} of them going on{skipped_text}.", if n == 1 { "" } else { "s" }),
+    }
+}
+
+/// `runs`' result: `summary` (`runs_summary`), `runs` (the rows), `runs_total` (`seen - skipped`),
+/// `more` (the listing was cut), `skipped`.
+pub fn runs_result(app: &App, seen: usize, skipped: usize, going: usize, more: bool, rows: Vec<J>) -> J {
+    let summary = runs_summary(app, seen, skipped, rows.len(), going);
+    J::result(summary, vec![("runs", J::Arr(rows)), ("runs_total", J::from(seen.saturating_sub(skipped))), ("more", J::from(more)), ("skipped", J::from(skipped))])
+}
+
+/// When process `pid` started, in ms since 1970 (its creation time, `GetProcessTimes`, as
+/// `cli_runs` reads it); None when it cannot be asked (gone, or not this account's to ask).
+pub fn process_started(pid: u32) -> Option<i64> {
+    process_look(pid).map(|(started, _)| started)
+}
+
+/// Process `pid`'s start (ms since 1970) and whether it still runs (its exit code is STILL_ACTIVE
+/// and a wait on it does not end at once, as `cli_runs`' `process_alive` asks); None when it
+/// cannot be opened or its times read. An exited process stays openable while anyone holds a
+/// handle to it: that one is not running.
+fn process_look(pid: u32) -> Option<(i64, Option<bool>)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    // SAFETY: a query-and-wait handle, closed below on every path; a protected process (audiodg)
+    // refuses the wait right: then query rights alone, and whether it runs is not known.
+    let (h, waitable) = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) } {
+        // SAFETY: as above, query rights only.
+        h if h.is_null() => (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }, false),
+        h => (h, true),
+    };
+    if h.is_null() {
+        return None;
+    }
+    let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut c, mut e, mut k, mut u) = (z(), z(), z(), z());
+    let mut code = 0u32;
+    // SAFETY: the open handle and plain values the calls fill; a wait of 0 ms never blocks.
+    let ok = unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0;
+    // SAFETY: as above.
+    let alive = waitable.then(|| unsafe { GetExitCodeProcess(h, &mut code) != 0 && code == 259 && WaitForSingleObject(h, 0) == WAIT_TIMEOUT });
+    // SAFETY: the handle opened above, closed once.
+    unsafe { CloseHandle(h) };
+    let ticks = (i64::from(c.dwHighDateTime) << 32) | i64::from(c.dwLowDateTime);
+    (ok && ticks > 0).then(|| (ticks / 10_000 - 11_644_473_600_000, alive))
+}
+
+/// A process's identity (F26) as a result's keys, in this order: `pid`, and `started` (its start,
+/// RFC 3339 local time with milliseconds, `rfc3339_ms`; null when not known). An option that takes
+/// a start time takes that same text (`parse_rfc3339`).
+pub fn started(pid: u32, started_ms: Option<i64>) -> Vec<(&'static str, J)> {
+    vec![("pid", J::from(pid)), ("started", J::from(started_ms.and_then(rfc3339_ms)))]
+}
+
+/// F26: whether `pid` is still the RUNNING process that started at `started_ms` (a reused pid is
+/// another process: `changed`; one that has exited is gone, though someone may still hold a handle
+/// to it); None when it cannot be asked. A protected process that refuses the wait right is
+/// answered from its start time alone.
+pub fn same_process(pid: u32, started_ms: i64) -> Option<bool> {
+    process_look(pid).map(|(s, alive)| alive.unwrap_or(true) && s == started_ms)
+}
+
+/// The text `rfc3339` or `rfc3339_ms` writes (`2026-11-23T14:00:00+01:00`,
+/// `2026-11-23T14:00:00.250+01:00`) as ms since 1970; None for anything else (no `Z`, no other
+/// number of fraction digits, no date that is not one).
+pub fn parse_rfc3339(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    let frac = match b.len() {
+        25 => false,
+        29 => true,
+        _ => return None,
+    };
+    let num = |r: std::ops::Range<usize>| -> Option<i64> { b.get(r.clone()).filter(|d| d.iter().all(u8::is_ascii_digit))?; text.get(r)?.parse().ok() };
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    if !(at(4, b'-') && at(7, b'-') && at(10, b'T') && at(13, b':') && at(16, b':')) {
+        return None;
+    }
+    let (y, mo, d, h, mi, s) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    let (ms, o) = if frac {
+        if !at(19, b'.') {
+            return None;
+        }
+        (num(20..23)?, 23)
+    } else {
+        (0, 19)
+    };
+    let sign = match b.get(o) {
+        Some(b'+') => 1,
+        Some(b'-') => -1,
+        _ => return None,
+    };
+    if !at(o + 3, b':') {
+        return None;
+    }
+    let (oh, om) = (num(o + 1..o + 3)?, num(o + 4..o + 6)?);
+    if !(1..=12).contains(&mo) || d < 1 || h > 23 || mi > 59 || s > 59 || oh > 23 || om > 59 {
+        return None;
+    }
+    let days = days_from_civil(y, mo, d);
+    if civil_from_days(days) != (y, mo, d) {
+        return None;
+    }
+    let local = days * 86_400 + h * 3600 + mi * 60 + s;
+    Some((local - sign * (oh * 3600 + om * 60)) * 1000 + ms)
 }
