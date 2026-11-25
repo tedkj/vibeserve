@@ -18,7 +18,9 @@
 //!   the output FOLDER (judged right after the open: off its drive or server is refused). A
 //!   directory link on the way (not the last part) is passed by every open by name, then judged
 //!   (`link_elsewhere`; see "What remains"). The `Protected` folders themselves (`existing`) are
-//!   opened as given, followed: they are the app's own known folders, never caller text. `walk`,
+//!   opened as given, followed: they are the app's own known folders, never caller text (the
+//!   system ones are fetched unverified, `known_folder_unverified`, and one whose text is not on a
+//!   local disk is compared by text only, never opened). `walk`,
 //!   the `*_at` operations and `own_folder` follow nothing, anywhere.
 //! - An ENGINE that opens by name follows every link: a `Checked` handed to an engine is followed
 //!   through a file symbolic link (to another drive, or to `\\host\share`: a network contact with
@@ -832,7 +834,17 @@ fn open_with(p: &Path, link_itself: bool, access: u32, share: u32) -> std::io::R
     let flags = FILE_FLAG_BACKUP_SEMANTICS | if link_itself { FILE_FLAG_OPEN_REPARSE_POINT } else { 0 };
     // SAFETY: a NUL-ended path; the handle is closed by `Handle`.
     let h = unsafe { CreateFileW(name.as_ptr(), access, share, std::ptr::null(), OPEN_EXISTING, flags, std::ptr::null_mut()) };
-    if h == INVALID_HANDLE_VALUE { Err(std::io::Error::last_os_error()) } else { Ok(Handle(h)) }
+    if h == INVALID_HANDLE_VALUE {
+        // Read at once, on this thread, before any other call can change it: a delete pending
+        // and a real denial are both ERROR_ACCESS_DENIED to Win32 (`again_for`).
+        // SAFETY: a plain read of this thread's last status.
+        let status = unsafe { RtlGetLastNtStatus() };
+        let e = std::io::Error::last_os_error();
+        OPEN_STATUS.with(|s| s.set(status));
+        Err(e)
+    } else {
+        Ok(Handle(h))
+    }
 }
 
 /// `open_with` for attributes only, shared every way.
@@ -1037,6 +1049,9 @@ pub fn contains(folder: &Checked, own: &[PathBuf]) -> Result<bool, Refusal> {
 pub struct Protected {
     own: Vec<PathBuf>,
     system: Vec<PathBuf>,
+    /// System folders whose text is not on a disk of this PC (a Startup folder redirected to a
+    /// share): compared by text only, never opened.
+    system_text: Vec<PathBuf>,
 }
 
 impl Protected {
@@ -1044,9 +1059,12 @@ impl Protected {
     /// itself; `for_this_process` reads it and fails closed). The paths are OPENED AS GIVEN, with
     /// no path rule (they are meant to come from the app's own known folders, `host::paths()`):
     /// never pass a path read from a file or the window's settings here (a saved root on a share
-    /// would be opened, a network contact); make it a `Checked` first and use `from_checked`.
+    /// would be opened, a network contact); make it a `Checked` first and use `from_checked`. The
+    /// system folders are fetched unverified (`known_folder_unverified`) and judged by their text:
+    /// one that is not on a local drive of this PC is kept as text only and never opened.
     pub fn new(own: Vec<PathBuf>, elevated: bool) -> Protected {
-        Protected { own, system: if elevated { system_folders() } else { Vec::new() } }
+        let (system, system_text) = if elevated { sort_system(system_folders(), &dos_units) } else { (Vec::new(), Vec::new()) };
+        Protected { own, system, system_text }
     }
 
     /// `new` for folders that went through the path rule (`check_path`): their verbatim forms.
@@ -1076,12 +1094,20 @@ impl Protected {
         match inside(folder, &self.system) {
             Err(r) => Some(r),
             Ok(true) => Some(Refusal::SystemFolder),
+            Ok(false) if inside_by_text(folder.as_path(), &self.system_text) => Some(Refusal::SystemFolder),
             Ok(false) => None,
         }
     }
 
     /// The same for a folder held open (`hold_output_folder`): judged on where the handle really is.
     fn refuses_held(&self, h: &Handle) -> Option<Refusal> {
+        if !self.system_text.is_empty() {
+            match h.final_path() {
+                Some(at) if inside_by_text(&at, &self.system_text) => return Some(Refusal::SystemFolder),
+                Some(_) => {}
+                None => return Some(Refusal::UnknownFolder),
+            }
+        }
         for (folders, word) in [(&self.own, Refusal::OwnFolder), (&self.system, Refusal::SystemFolder)] {
             let there = existing(folders);
             let r = if there.is_empty() {
@@ -1103,27 +1129,79 @@ impl Protected {
 }
 
 /// Windows, Program Files (64-bit, x86, and the folder 64-bit programs see), this user's and all
-/// users' Startup folder, as Windows names them (known folders; none read from the environment,
-/// which the caller sets).
+/// users' Startup folder, as Windows names them (known folders, unverified: none read from the
+/// environment, which the caller sets).
 fn system_folders() -> Vec<PathBuf> {
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_CommonStartup, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_Startup, FOLDERID_Windows, SHGetKnownFolderPath};
-    let mut out = Vec::new();
-    for id in [FOLDERID_Windows, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_ProgramFilesX64, FOLDERID_Startup, FOLDERID_CommonStartup] {
-        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
-        // SAFETY: a known folder id and an out-pointer; the string is freed below on every path.
-        let hr = unsafe { SHGetKnownFolderPath(&id, 0, std::ptr::null_mut(), &mut p) };
-        // SAFETY: the NUL-ended string Windows handed back (or null).
-        if hr >= 0
-            && let Some(s) = unsafe { wide_z(p) }
-            && !s.is_empty()
-        {
-            out.push(PathBuf::from(s));
+    use windows_sys::Win32::UI::Shell::{FOLDERID_CommonStartup, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_Startup, FOLDERID_Windows};
+    [FOLDERID_Windows, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_ProgramFilesX64, FOLDERID_Startup, FOLDERID_CommonStartup].iter().filter_map(known_folder_unverified).collect()
+}
+
+/// Known folders' TEXT sorted by the path rule, nothing opened: a path on a drive letter whose
+/// device is a local disk (`LOCAL_DEVICES`) may be opened and compared by identity; anything else
+/// (a share, a mapped or subst drive, an unknown device, a text the path rule refuses) is kept as
+/// text only.
+fn sort_system(texts: Vec<PathBuf>, device: &dyn Fn(&[u16]) -> DosName) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut on_pc = Vec::new();
+    let mut text_only = Vec::new();
+    for t in texts {
+        let v = raw(&verbatim(&t, Path::new("")));
+        let lettered = v.len() >= 6 && verbatim_prefix(&v) && letter(v[4]) && v[5] == COLON;
+        let dev = if lettered { device(&v[4..6]) } else { DosName::Missing };
+        let local = check_path(&t, Path::new(""), &Nowhere).is_ok() && matches!(&dev, DosName::Is(d) if local_device(d));
+        if local {
+            on_pc.push(t);
+            continue;
         }
-        // SAFETY: the buffer SHGetKnownFolderPath allocated (null is allowed).
-        unsafe { CoTaskMemFree(p.cast()) };
+        // Text only; and the same place in the other form a held folder's final path may show:
+        // a mapped letter's share (`\\server\share\...`), a subst drive's target (`C:\work\...`),
+        // both from this session's own table (no contact).
+        let rest: &[u16] = if lettered && v.len() > 6 { &v[6..] } else { &[] };
+        if let DosName::Is(d) = &dev
+            && let Some(base) = share_of_device(d).or_else(|| dos_path(d).map(|p| p[4..].to_vec()))
+        {
+            let mut alt = base;
+            while alt.last() == Some(&BS) {
+                alt.pop();
+            }
+            alt.extend_from_slice(rest);
+            text_only.push(PathBuf::from(OsString::from_wide(&alt)));
+        }
+        text_only.push(t);
     }
-    out
+    (on_pc, text_only)
+}
+
+/// The share a mapped drive's device name leads to (`\Device\LanmanRedirector\;Z:...\server\share`
+/// or `\??\UNC\server\share`) as `\\server\share`; None for anything else.
+fn share_of_device(dev: &[u16]) -> Option<Vec<u16>> {
+    let (server, share) = if starts_ci(dev, r"\??\UNC\") {
+        let mut p = dev[8..].split(|&c| c == BS);
+        (p.next()?, p.next()?)
+    } else {
+        let parts: Vec<&[u16]> = dev.split(|&c| c == BS).collect();
+        let at = parts.iter().rposition(|p| p.first() == Some(&u16::from(b';')))?;
+        (*parts.get(at + 1)?, *parts.get(at + 2)?)
+    };
+    (!server.is_empty() && !share.is_empty()).then(|| [vec![BS, BS], server.to_vec(), vec![BS], share.to_vec()].concat())
+}
+
+/// A known folder's path as Windows has it, WITHOUT checking that it is there
+/// (`SHGetKnownFolderPath` with KF_FLAG_DONT_VERIFY): with flags 0 Windows looks for the folder
+/// first, and a known folder redirected to `\\host\share` is then contacted before any guard code
+/// sees its text (measured: a missing redirected folder answered 0x80070003). The text comes back
+/// untouched; judge it with `check_path` before anything opens it. None when Windows has no path.
+pub fn known_folder_unverified(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    const KF_FLAG_DONT_VERIFY: u32 = 0x4000;
+    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: a known folder id and an out-pointer; the string is freed below on every path.
+    let hr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as _, std::ptr::null_mut(), &mut p) };
+    // SAFETY: the NUL-ended string Windows handed back (or null).
+    let s = if hr >= 0 { unsafe { wide_z(p) } } else { None };
+    // SAFETY: the buffer SHGetKnownFolderPath allocated (null is allowed).
+    unsafe { CoTaskMemFree(p.cast()) };
+    s.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
 /// A file the shell acts on when it merely shows or opens a folder (or a drive): `desktop.ini`,
@@ -1429,7 +1507,8 @@ pub fn write_output_with(path: &Checked, overwrite: bool, protected: &Protected,
 
 /// A file name from outside, for a file made inside a checked folder (`create_new_in`): one name
 /// (no `\`, `/`, `:` or characters Windows refuses in names, not `.` or `..`, no trailing dot or
-/// space, at most 255 characters), not a bare device name, not a shell file.
+/// space, at most 255 characters), not a device name (bare, or with an extension or spaces
+/// before it: `nul.json`, `con .txt`, `COM1.log`, `LPT¹`, `CONIN$`), not a shell file.
 pub fn check_new_name(name: &OsStr) -> Result<(), Refusal> {
     let u: Vec<u16> = name.encode_wide().collect();
     if u.contains(&COLON) {
@@ -1439,13 +1518,24 @@ pub fn check_new_name(name: &OsStr) -> Result<(), Refusal> {
     if u.is_empty() || u.len() > 255 || u.iter().any(|&c| bad(c)) || u == [DOT] || u == [DOT, DOT] || matches!(u.last(), Some(&c) if c == DOT || c == u16::from(b' ')) {
         return Err(Refusal::NotAPath);
     }
-    if bare_device(&u) {
+    if bare_device(&u) || reserved_device_name(&u) {
         return Err(Refusal::Device);
     }
     if shell_file(&String::from_utf16_lossy(&u)) {
         return Err(Refusal::ShellFile);
     }
     Ok(())
+}
+
+/// A name Windows reads as a device even with an extension (`nul.json`, `con .txt`, `COM1.log`):
+/// the part before the first dot, spaces at its end dropped, any case, is `CON`, `PRN`, `AUX`,
+/// `NUL`, `CONIN$`, `CONOUT$`, or `COM`/`LPT` with one digit 0-9 or a superscript ¹ ² ³ (as Git
+/// for Windows judges a path part; VibeRepos' reviewed list).
+fn reserved_device_name(u: &[u16]) -> bool {
+    let text = String::from_utf16_lossy(u);
+    let base = text.split('.').next().unwrap_or("").trim_end_matches(' ').to_lowercase();
+    let numbered = |p: &str| base.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '\u{00B9}' | '\u{00B2}' | '\u{00B3}')));
+    matches!(base.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$") || numbered("com") || numbered("lpt")
 }
 
 /// A new file under a name from outside, inside a checked folder (`check_output_folder` first):
@@ -1505,8 +1595,15 @@ impl ReadRefusal {
 ///
 /// A file another process replaces whole by a move (a run file saved once a second) can vanish
 /// for the moment of the move at the look, or be held or deleted by the move between the look and
-/// the reopen: then the whole checked open is made again, up to three more times, each one fully
-/// checked, and only then refused (`Missing`, or Windows' error).
+/// the reopen: then the whole checked open is made again, each time fully checked. A sharing
+/// violation or a delete pending (told from a real denial by the NT status read right after the
+/// failed call) gets the growing pauses of `RETRY_PAUSES_MS` (7 more tries within about 400 ms,
+/// enough for a machine under load); a file not there (or another file at the reopen) gets three
+/// more looks 15 ms apart (`SHORT_PAUSES_MS`, about 45 ms: a real miss is answered that quickly);
+/// a plain access denial, a link, a folder, a device or anything else the look judges is answered
+/// at once. What remains: under extreme load a reader can still meet the rename gap at all four
+/// looks and answer `not_found` for a file being replaced; the rate is small, not zero (a caller
+/// polling a run file reads again on its next turn; a stress test allows a tiny rate).
 pub fn open_input(path: &Checked) -> Result<std::fs::File, ReadRefusal> {
     retried(|| open_input_once(path))
 }
@@ -1519,62 +1616,111 @@ pub fn open_input(path: &Checked) -> Result<std::fs::File, ReadRefusal> {
 pub fn check_input(path: &Checked) -> Result<(), ReadRefusal> {
     retried(|| {
         let (_, first) = look_input(path)?;
-        if first.is_none() { Err((ReadRefusal::NotAFile, false)) } else { Ok(()) }
+        if first.is_none() { Err((ReadRefusal::NotAFile, Again::No)) } else { Ok(()) }
     })
 }
 
-/// A checked look or open, made again (fully) up to three more times while a file being replaced
-/// by a move can explain its refusal, then refused.
-fn retried<T>(once: impl Fn() -> Result<T, (ReadRefusal, bool)>) -> Result<T, ReadRefusal> {
-    let mut retries = 0;
+/// The pauses between tries of an operation that met a moment's state of a file held by another
+/// (a sharing violation, a delete pending; an own file's replace, `rename_at`): growing, about
+/// 400 ms in all, then the answer is given. Never used for a link, a folder, a missing file, a
+/// plain access denial or any refusal the thing itself explains.
+const RETRY_PAUSES_MS: &[u64] = &[5, 10, 20, 40, 80, 120, 120];
+
+/// The short looks again for a file that was not there, or another file at the reopen (the rename
+/// gap of a file replaced by a move; under load one 10 ms look was measured too short): three more
+/// looks 15 ms apart, about 45 ms, then the answer.
+const SHORT_PAUSES_MS: &[u64] = &[15, 15, 15];
+
+/// Whether a refused look or open is tried again, and on which schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Again {
+    /// The answer stands (a link, a folder, a device, a plain access denial, ...).
+    No,
+    /// Not there, or not the same file: three short looks more (`SHORT_PAUSES_MS`).
+    Short,
+    /// A sharing violation or a delete pending: the long schedule (`RETRY_PAUSES_MS`).
+    Long,
+}
+
+/// A checked look or open, made again (fully) while its refusal can be a moment's state: after the
+/// short pause for a miss, after each long pause for a file held by another; then refused.
+fn retried<T>(once: impl Fn() -> Result<T, (ReadRefusal, Again)>) -> Result<T, ReadRefusal> {
+    let (mut long, mut short) = (RETRY_PAUSES_MS.iter(), SHORT_PAUSES_MS.iter());
     loop {
-        match once() {
+        let (r, again) = match once() {
             Ok(v) => return Ok(v),
-            Err((_, true)) if retries < 3 => {
-                retries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(15));
-            }
-            Err((r, _)) => return Err(r),
+            Err(e) => e,
+        };
+        let pause = match again {
+            Again::No => None,
+            Again::Short => short.next(),
+            Again::Long => long.next(),
+        };
+        match pause {
+            Some(ms) => std::thread::sleep(std::time::Duration::from_millis(*ms)),
+            None => return Err(r),
         }
     }
 }
 
-/// Held by a move under way (sharing violation, a delete pending): another try may see the file
-/// that took the name.
-fn busy(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(5 | 32))
+const STATUS_DELETE_PENDING: i32 = 0xC000_0056_u32 as i32;
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// The NTSTATUS behind this thread's last Win32 error (ntdll; not in windows-sys).
+    fn RtlGetLastNtStatus() -> i32;
+}
+
+thread_local! {
+    /// The NTSTATUS of this thread's last failed open by `open_with`, read with
+    /// `RtlGetLastNtStatus` right after the failed `CreateFileW` on the same thread (Win32 maps a
+    /// delete pending and a real denial alike to ERROR_ACCESS_DENIED; only the status tells them
+    /// apart).
+    static OPEN_STATUS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// How a failed open is tried again: a sharing violation, or an access denied that is really a
+/// delete pending (`status`: the NTSTATUS read right after the failure), the long schedule; a miss
+/// the short one; anything else (a real denial) never.
+fn again_for(e: &std::io::Error, status: i32) -> Again {
+    match e.raw_os_error() {
+        Some(32) => Again::Long,
+        Some(5) if status == STATUS_DELETE_PENDING => Again::Long,
+        Some(2 | 3) => Again::Short,
+        _ => Again::No,
+    }
 }
 
 /// The look of `open_input` and `check_input`: the thing at the path opened as itself (no link
 /// followed) and judged (on a disk, a link before a folder), with its identity. The refusal, and
 /// whether a file being replaced by a move can explain it (worth another try).
-fn look_input(path: &Checked) -> Result<(Handle, Option<Id>), (ReadRefusal, bool)> {
+fn look_input(path: &Checked) -> Result<(Handle, Option<Id>), (ReadRefusal, Again)> {
     let full = path.as_path();
     if classify(full) == Err(Refusal::Device) {
-        return Err((ReadRefusal::Device, false));
+        return Err((ReadRefusal::Device, Again::No));
     }
     let itself = match open_checked(full, true) {
         Ok(h) => h,
-        // Not there at the look: gone for the moment of a move, possibly (a real miss costs the
-        // three short tries, under 50 ms, before `not_found`).
-        Err(Opened::Missing) => return Err((ReadRefusal::Missing, true)),
-        Err(Opened::Elsewhere) => return Err((ReadRefusal::Elsewhere, false)),
+        // Not there at the look: gone for the moment of a move, possibly (a real miss costs one
+        // three short looks more, about 45 ms, before `not_found`).
+        Err(Opened::Missing) => return Err((ReadRefusal::Missing, Again::Short)),
+        Err(Opened::Elsewhere) => return Err((ReadRefusal::Elsewhere, Again::No)),
         Err(Opened::Failed(e)) => {
-            let again = busy(&e);
+            let again = again_for(&e, OPEN_STATUS.with(|s| s.get()));
             return Err((ReadRefusal::Io(e), again));
         }
     };
     if !itself.on_disk() {
-        return Err((ReadRefusal::Device, false));
+        return Err((ReadRefusal::Device, Again::No));
     }
-    let Some((attrs, tag)) = itself.attributes() else { return Err((ReadRefusal::Io(std::io::Error::last_os_error()), false)) };
+    let Some((attrs, tag)) = itself.attributes() else { return Err((ReadRefusal::Io(std::io::Error::last_os_error()), Again::No)) };
     // A link first: a directory link is a link (an app that reads `NotAFile` as "not my concern"
     // would otherwise let its engine follow it).
     if attrs & REPARSE != 0 && tag & SURROGATE != 0 {
-        return Err((ReadRefusal::Link, false));
+        return Err((ReadRefusal::Link, Again::No));
     }
     if attrs & DIRECTORY != 0 {
-        return Err((ReadRefusal::NotAFile, false));
+        return Err((ReadRefusal::NotAFile, Again::No));
     }
     let first = itself.identity();
     Ok((itself, first))
@@ -1582,7 +1728,7 @@ fn look_input(path: &Checked) -> Result<(Handle, Option<Id>), (ReadRefusal, bool
 
 /// One checked open of `open_input`: the refusal, and whether a file being replaced by a move can
 /// explain it (worth another try).
-fn open_input_once(path: &Checked) -> Result<std::fs::File, (ReadRefusal, bool)> {
+fn open_input_once(path: &Checked) -> Result<std::fs::File, (ReadRefusal, Again)> {
     use std::os::windows::io::AsRawHandle;
     let full = path.as_path();
     let (itself, first) = look_input(path)?;
@@ -1596,8 +1742,10 @@ fn open_input_once(path: &Checked) -> Result<std::fs::File, (ReadRefusal, bool)>
         // SAFETY: the open handle `itself`; the new handle is owned by the File made from it.
         let h = unsafe { ReOpenFile(itself.0, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0) };
         if h == INVALID_HANDLE_VALUE {
+            // SAFETY: a plain read of this thread's last status, right after the failed call.
+            let status = unsafe { RtlGetLastNtStatus() };
             let e = std::io::Error::last_os_error();
-            let again = busy(&e) || missing(&e);
+            let again = again_for(&e, status);
             return Err((ReadRefusal::Io(e), again));
         }
         // SAFETY: a handle just opened, owned by nothing else.
@@ -1608,20 +1756,20 @@ fn open_input_once(path: &Checked) -> Result<std::fs::File, (ReadRefusal, bool)>
     let (disk, now, gone) = (again.on_disk(), again.identity(), left(full, &again));
     std::mem::forget(again); // the handle is the file's: closed when `file` drops
     if gone {
-        return Err((ReadRefusal::Elsewhere, false));
+        return Err((ReadRefusal::Elsewhere, Again::No));
     }
     if !disk {
-        return Err((ReadRefusal::Device, false));
+        return Err((ReadRefusal::Device, Again::No));
     }
     if first.is_none() {
-        return Err((ReadRefusal::NotAFile, false));
+        return Err((ReadRefusal::NotAFile, Again::No));
     }
     // Never another file (the reopen is of the same one): kept as a last check.
     if first != now {
-        return Err((ReadRefusal::NotAFile, true));
+        return Err((ReadRefusal::NotAFile, Again::Short));
     }
-    if !file.metadata().map_err(|e| (ReadRefusal::Io(e), false))?.is_file() {
-        return Err((ReadRefusal::NotAFile, false));
+    if !file.metadata().map_err(|e| (ReadRefusal::Io(e), Again::No))?.is_file() {
+        return Err((ReadRefusal::NotAFile, Again::No));
     }
     Ok(file)
 }
@@ -2185,6 +2333,8 @@ struct Trail {
 enum Stop {
     Refused(WalkRefusal),
     Missing { at: usize, trail: Option<Trail> },
+    /// The caller's stop hook said stop (walk_until).
+    Halted,
 }
 
 impl From<WalkRefusal> for Stop {
@@ -2197,6 +2347,8 @@ struct Walker<'a> {
     rules: WalkRules,
     device: &'a dyn Fn(&[u16]) -> DosName,
     hops: usize,
+    /// Asked between steps: true stops the walk (walk_until).
+    stop: Option<&'a dyn Fn() -> bool>,
 }
 
 /// FILE_READ_ATTRIBUTES alone: a step's look. Never SYNCHRONIZE: a listable parent grants
@@ -2421,6 +2573,9 @@ impl Walker<'_> {
         use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
         use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, SYNCHRONIZE};
         for (i, part) in parts.iter().enumerate() {
+            if self.stop.is_some_and(|s| s()) {
+                return Err(Stop::Halted);
+            }
             let last = i + 1 == parts.len();
             let parent = t.held.raw();
             let pinned = pin && last;
@@ -2549,13 +2704,73 @@ pub fn walk(path: &Checked, rules: WalkRules) -> Result<Walked, WalkRefusal> {
     walk_with(path, rules, &dos_units)
 }
 
+/// Why `walk_until` or `list_at_until` gave no answer: the operation's own refusal, or the caller's
+/// stop hook said stop (word `stopped`, which an app declares in its `App.states` if it shows it).
+/// A type of its own so that `WalkRefusal` and `AtError` keep exactly their variants.
+#[derive(Debug)]
+pub enum Halt<E> {
+    Refused(E),
+    Stopped,
+}
+
+impl<E> Halt<E> {
+    /// Whether the stop hook ended it.
+    pub fn stopped(&self) -> bool {
+        matches!(self, Halt::Stopped)
+    }
+}
+
+impl Halt<WalkRefusal> {
+    /// The refusal's word, or `stopped`.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Halt::Refused(r) => r.word(),
+            Halt::Stopped => "stopped",
+        }
+    }
+}
+
+impl Halt<AtError> {
+    /// The refusal's word, or `stopped`.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Halt::Refused(r) => r.word(),
+            Halt::Stopped => "stopped",
+        }
+    }
+}
+
+/// `walk` with a stop hook (a deadline, a cancel flag: `&|| Instant::now() > deadline`), asked
+/// before every step (and every step of a junction's or subst drive's target): true ends the walk
+/// at once with `Halt::Stopped`, holding nothing. A single step that hangs inside Windows (a
+/// failing disk) cannot be interrupted here: the hook is asked again only once that call returns.
+pub fn walk_until(path: &Checked, rules: WalkRules, stop: &dyn Fn() -> bool) -> Result<Walked, Halt<WalkRefusal>> {
+    let mut w = Walker { rules, device: &dos_units, hops: 0, stop: Some(stop) };
+    let judge = w.judge_all();
+    match w.path(&raw(path.as_path()), false, judge) {
+        Ok(t) => Ok(walked(t, rules)),
+        Err(Stop::Refused(r)) => Err(Halt::Refused(r)),
+        Err(Stop::Halted) => Err(Halt::Stopped),
+        Err(Stop::Missing { at, .. }) => Err(Halt::Refused(WalkRefusal::Missing { at })),
+    }
+}
+
+/// `list_at` with a stop hook, asked before each page of entries Windows hands back (some 64 KiB):
+/// true ends the listing with `Halt::Stopped`. A single page call that hangs inside Windows cannot
+/// be interrupted here.
+pub fn list_at_until(folder: &Held, cap: usize, stop: &dyn Fn() -> bool) -> Result<Listing, Halt<AtError>> {
+    list_with(folder, cap, Some(stop))
+}
+
 /// `walk` with the device table given (tests: a fake table of subst and network drives).
 fn walk_with(path: &Checked, rules: WalkRules, device: &dyn Fn(&[u16]) -> DosName) -> Result<Walked, WalkRefusal> {
-    let mut w = Walker { rules, device, hops: 0 };
+    let mut w = Walker { rules, device, hops: 0, stop: None };
     let judge = w.judge_all();
     match w.path(&raw(path.as_path()), false, judge) {
         Ok(t) => Ok(walked(t, rules)),
         Err(Stop::Refused(r)) => Err(r),
+        // No stop hook here: never.
+        Err(Stop::Halted) => Err(WalkRefusal::Os(1223)),
         Err(Stop::Missing { at, .. }) => Err(WalkRefusal::Missing { at }),
     }
 }
@@ -2696,6 +2911,15 @@ pub struct Listing {
 /// listing could be fetched from the cloud). One listing at a time per held folder (the listing's place is
 /// the handle's). Holds nothing of its own (the held folder stays the caller's).
 pub fn list_at(folder: &Held, cap: usize) -> Result<Listing, AtError> {
+    list_with(folder, cap, None).map_err(|h| match h {
+        Halt::Refused(e) => e,
+        // No stop hook here: never.
+        Halt::Stopped => AtError::Io(std::io::Error::from_raw_os_error(1223)),
+    })
+}
+
+/// list_at, asking stop between the pages Windows hands back (list_at_until).
+fn list_with(folder: &Held, cap: usize, stop: Option<&dyn Fn() -> bool>) -> Result<Listing, Halt<AtError>> {
     use windows_sys::Win32::Storage::FileSystem::{FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, GetFileInformationByHandleEx};
     let h = &folder.0;
     // A cloud placeholder folder (passed through by `WalkRules::placeholder_folders`) is never
@@ -2703,7 +2927,7 @@ pub fn list_at(folder: &Held, cap: usize) -> Result<Listing, AtError> {
     // Nor is a folder held only to open from (the folder of a file reached blind): it is opened from
     // only.
     if h.attributes().is_none_or(|(a, _)| a & PLACEHOLDER != 0) {
-        return Err(AtError::NotAFolder);
+        return Err(Halt::Refused(AtError::NotAFolder));
     }
     let mut out: Vec<Entry> = Vec::new();
     let mut buf = vec![0u64; 8 * 1024];
@@ -2712,6 +2936,9 @@ pub fn list_at(folder: &Held, cap: usize) -> Result<Listing, AtError> {
     // restarts the listing from the top.
     let (mut extd, mut first) = (true, true);
     loop {
+        if stop.is_some_and(|s| s()) {
+            return Err(Halt::Stopped);
+        }
         let class = match (extd, first) {
             (true, true) => FileIdExtdDirectoryRestartInfo,
             (true, false) => FileIdExtdDirectoryInfo,
@@ -2727,7 +2954,7 @@ pub fn list_at(folder: &Held, cap: usize) -> Result<Listing, AtError> {
                     extd = false;
                     continue;
                 }
-                _ => return Err(AtError::Io(e)),
+                _ => return Err(Halt::Refused(AtError::Io(e))),
             }
         }
         first = false;
@@ -2886,20 +3113,73 @@ pub fn create_new_at(folder: &Held, name: &OsStr) -> Result<std::fs::File, AtErr
     })
 }
 
+/// Who may open a file made by `create_shared_at` while its handle is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Share {
+    pub read: bool,
+    pub write: bool,
+    pub delete: bool,
+}
+
+/// For the app's OWN folders only: `create_new_at` with the sharing given (a run log others may
+/// read while it is written: `Share { read: true, ..Share::default() }`): the same name rule, made
+/// new by the folder's handle (FILE_CREATE: nothing is ever replaced, `Exists`; a link of that
+/// name is a name taken), FILE_OPEN_REPARSE_POINT and FILE_NON_DIRECTORY_FILE, opened for writing
+/// and for its own deletion or renaming. Held by another under that name: `Busy`.
+pub fn create_shared_at(folder: &Held, name: &OsStr, share: Share) -> Result<std::fs::File, AtError> {
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES, SYNCHRONIZE};
+    let n = plain_units(name).ok_or(AtError::Name)?;
+    let bits = u32::from(share.read) | u32::from(share.write) << 1 | u32::from(share.delete) << 2;
+    let (h, _) = nt_open(folder.raw(), &n, GENERIC_WRITE | DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES, bits, FILE_CREATE, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT).map_err(at_status)?;
+    Ok(into_file(h))
+}
+
+/// Whether `name` in the held folder is a plain file, looked at as itself (attributes only, no
+/// link followed, no recall): the one kind of thing a moment's busy answer is retried for.
+fn plain_file_named(folder: &Held, name: &[u16]) -> bool {
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN, FILE_OPEN_REPARSE_POINT};
+    nt_open(folder.raw(), name, LOOK, SHARE_ALL, FILE_OPEN, FILE_OPEN_REPARSE_POINT | NO_RECALL).is_ok_and(|(h, _)| h.attributes().is_some_and(|(a, _)| a & (DIRECTORY | REPARSE | PLACEHOLDER) == 0))
+}
+
 /// For the app's OWN folders only: `from` renamed to `to` inside the held folder, both by the
 /// folder's handle; `from` opened as itself (a link is `Link`, never renamed), and nothing at `to`
-/// is ever replaced (`Exists`).
+/// is ever replaced (`Exists`). When `from` is a plain file held a moment by another (busy,
+/// access denied), it is tried again after the growing pauses of `RETRY_PAUSES_MS` (about 400 ms
+/// in all); a folder or a link is answered at once.
 pub fn rename_at(folder: &Held, from: &OsStr, to: &OsStr) -> Result<(), AtError> {
+    let (f, t) = (plain_units(from).ok_or(AtError::Name)?, plain_units(to).ok_or(AtError::Name)?);
+    let mut pauses = RETRY_PAUSES_MS.iter();
+    loop {
+        let r = rename_once(folder, &f, &t);
+        let transient = match &r {
+            Err(AtError::Busy) => true,
+            Err(AtError::Io(e)) => matches!(e.raw_os_error(), Some(5 | 32)),
+            _ => false,
+        };
+        if transient
+            && plain_file_named(folder, &f)
+            && let Some(ms) = pauses.next()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(*ms));
+            continue;
+        }
+        return r;
+    }
+}
+
+/// One try of `rename_at`.
+fn rename_once(folder: &Held, f: &[u16], t: &[u16]) -> Result<(), AtError> {
     use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES, SYNCHRONIZE};
-    let (f, t) = (plain_units(from).ok_or(AtError::Name)?, plain_units(to).ok_or(AtError::Name)?);
-    let (h, _) = nt_open(folder.raw(), &f, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT).map_err(at_status)?;
+    let (h, _) = nt_open(folder.raw(), f, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT).map_err(at_status)?;
     match h.attributes() {
         None => return Err(last_at()),
         Some((a, tag)) if a & REPARSE != 0 && tag & SURROGATE != 0 => return Err(AtError::Link),
         Some(_) => {}
     }
-    rename_handle(h.0, folder.raw(), &t, false).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { AtError::Exists } else { AtError::Io(e) })
+    rename_handle(h.0, folder.raw(), t, false).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { AtError::Exists } else { AtError::Io(e) })
 }
 
 /// A regular file on a disk, through its handle: a link is `Link`, a folder or placeholder
@@ -3081,7 +3361,7 @@ fn own_folder_with(data: &Path, parts: &[&str], make_missing: bool, device: &dyn
     // The data folder's own index: parts before it may be judged junctions; it and every part
     // below it are made when missing and take no link.
     let first_made = base.len().saturating_sub(1);
-    let mut w = Walker { rules: WalkRules { junctions: true, placeholder_folders: false }, device, hops: 0 };
+    let mut w = Walker { rules: WalkRules { junctions: true, placeholder_folders: false }, device, hops: 0, stop: None };
     let t = match w.path(&v, true, first_made) {
         Ok(t) => t,
         Err(Stop::Missing { at, trail: Some(t) }) if make_missing && at >= first_made => {
@@ -3090,6 +3370,7 @@ fn own_folder_with(data: &Path, parts: &[&str], make_missing: bool, device: &dyn
         }
         Err(Stop::Missing { at, .. }) => return Err(WalkRefusal::Missing { at }),
         Err(Stop::Refused(r)) => return Err(r),
+        Err(Stop::Halted) => return Err(WalkRefusal::Os(1223)),
     };
     if !t.folder {
         return Err(WalkRefusal::NotAFolder);
@@ -3152,9 +3433,10 @@ impl OwnFolder {
     /// handles; without `replace` nothing there is replaced (`Exists`), with it the name's entry
     /// is replaced (a link or hard link there loses its name; its target is never written; a
     /// read-only file of the app's own there with one name is made writable by its handle and
-    /// replaced, a read-only one with more names is `Link`; a folder there is `NotAFile`; a file
-    /// held by another without delete sharing is `Busy`). The temporary file is deleted on every
-    /// failure.
+    /// replaced, a read-only one with more names is `Link`; a folder there is `NotAFile`; a plain
+    /// file held by another without delete sharing is tried again after the growing pauses of
+    /// `RETRY_PAUSES_MS`, about 400 ms in all, then `Busy`). The temporary file is deleted on
+    /// every failure.
     pub fn write(&self, name: &str, body: &[u8], replace: bool) -> Result<(), AtError> {
         use std::io::Write;
         let n = plain_units(OsStr::new(name)).ok_or(AtError::Name)?;
@@ -3164,14 +3446,28 @@ impl OwnFolder {
         })?;
         tmp.file.write_all(body).map_err(AtError::Io)?;
         tmp.file.sync_all().map_err(AtError::Io)?;
-        let moved = match rename_in(&tmp.file, &self.held.0, &n, replace) {
-            // Replacing was refused: told by what is there (`replace_blocked`: a folder, a read-only
-            // hard link, a read-only file made writable for one more try), else someone holds it
-            // without delete sharing (`Busy`).
-            Err(e) if replace && matches!(e.raw_os_error(), Some(5 | 32)) => {
-                if replace_blocked(&self.held, &n)? { rename_in(&tmp.file, &self.held.0, &n, true) } else { Err(e) }
+        let mut pauses = RETRY_PAUSES_MS.iter();
+        let mut cleared = false;
+        let moved = loop {
+            match rename_in(&tmp.file, &self.held.0, &n, replace) {
+                // Replacing was refused: told by what is there (`replace_blocked`: a folder, a
+                // read-only hard link; a read-only file made writable, once, for another try),
+                // else a plain file someone holds a moment without delete sharing: tried again
+                // after each pause, then `Busy`.
+                Err(e) if replace && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    if !cleared && replace_blocked(&self.held, &n)? {
+                        cleared = true;
+                        continue;
+                    }
+                    match pauses.next() {
+                        Some(ms) if plain_file_named(&self.held, &n) => {
+                            std::thread::sleep(std::time::Duration::from_millis(*ms));
+                        }
+                        _ => break Err(e),
+                    }
+                }
+                r => break r,
             }
-            r => r,
         };
         moved.map_err(|e| match e.raw_os_error() {
             _ if e.kind() == std::io::ErrorKind::AlreadyExists => AtError::Exists,
