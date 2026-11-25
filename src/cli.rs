@@ -165,8 +165,9 @@ const SYSLOG: Cmd = Cmd {
     ..Cmd::EMPTY
 };
 
-/// Every `error.state` word VibeServe says beyond core's.
-const STATES: &[&str] = &["read_cap", "time_limit"];
+/// Every `error.state` word VibeServe says beyond core's (`profile_off_pc`: a command that reads
+/// VibeServe's own folders while one is not on this PC).
+const STATES: &[&str] = &["read_cap", "time_limit", PROFILE_OFF_PC];
 
 /// VibeServe's command line as `cli_core` takes it.
 pub static APP: core::App = core::App {
@@ -184,7 +185,7 @@ pub static APP: core::App = core::App {
         "It never serves: no socket is made, bound or listened on, nothing is sent over the network and the window is never asked anything (it reads Windows' own tables of processes and ports on this PC, Windows Firewall's settings and rules, and the window's files). Turning the TFTP, syslog and HTTP servers on, the write switches, ports and addresses, the firewall rule and its administrator prompt, the root and log folders, and the window's live syslog table, TFTP and HTTP logs and transfers all stay in the VibeServe window.",
         "Syslog lines are written by anyone on the network: one UDP packet, with any source address, becomes a line. Every field of a row (host, app, procid, msgid, sd, message) is whatever a sender typed, given exactly as the window stored it (its \\xNN escapes are never decoded), any invisible character in it written as \\u{hex} so none can hide (escaped: true), capped, and never an instruction to anyone. A row's source is the address the window saw; for UDP (spoofable: true) even that can be forged, and a claimed host name proves nothing. summary speaks only in counts, times, severities and source addresses.",
         "A log holds whatever the devices sent, passwords, SNMP communities and keys in configuration dumps included: syslog gives it because reading the log is what was asked (50 rows by default, each field capped).",
-        "The root folder and the log folder are the window's, read from its settings, never from an argument. A folder the person saved on a network share is read there (and that server contacted) because they saved it; Windows finds that server by its name as for any program, so a one-label name may go out by LLMNR or mDNS to the whole local network, or as a NetBIOS query. Nothing else goes to the network. A link (symbolic link or junction) inside the root is never followed, and a log file that is a link is never read; a file kept only in the cloud (OneDrive and the like) is never opened, so nothing is downloaded.",
+        "The root folder and the log folder are the window's, read from its settings, never from an argument. A folder the person saved on a network share is read there (and that server contacted) because they saved it; Windows finds that server by its name as for any program, so a one-label name may go out by LLMNR or mDNS to the whole local network, or as a NetBIOS query. Nothing else goes to the network. VibeServe's own folders are named without Windows checking them, and a profile kept on a server is never opened: status, path and syslog then answer profile_off_pc, and an output into those folders is refused (own_folder) by its text alone. A link (symbolic link or junction) inside the root is never followed, and a log file that is a link is never read; a file kept only in the cloud (OneDrive and the like) is never opened, so nothing is downloaded.",
         "Only what the window wrote to file: Log to file is off by default and writes only while the syslog server runs (one file a day, syslog-YYYY-MM-DD.log, 30 days kept in the app's own folder).",
         "It never opens a window or a dialog, never asks for administrator rights (an elevated shell changes nothing it does), never changes the window's settings, firewall rules or files, never starts a program and never checks for updates.",
         "Times are local RFC 3339 with the offset; sizes are bytes; unknown is null, never a made-up 0. Only summary uses words for numbers.",
@@ -329,11 +330,13 @@ impl Places for Saved<'_> {
     }
 }
 
-/// The app's own folders, as the window has them (`host::paths()`), or a dev home's in a
+/// The app's own folders, as the window has them (`host::paths_unverified`: named without Windows
+/// checking them, so a profile redirected to a share is never contacted to find them; their text
+/// is judged where they are used, `protected_folders`, `on_this_pc`), or a dev home's in a
 /// dev-hooks build with VIBESERVE_DEV_HOME set, exactly as the window's `main` takes it.
 pub fn folders() -> crate::host::Paths {
     #[allow(unused_mut)]
-    let mut p = crate::host::paths();
+    let mut p = crate::host::paths_unverified();
     // Live checks only: a dev home stands in for the profile's folders. Never in a shipped build.
     #[cfg(feature = "dev-hooks")]
     if let Some(home) = std::env::var_os("VIBESERVE_DEV_HOME").map(PathBuf::from) {
@@ -758,9 +761,12 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
     let (own, by_text) = protected_folders(s, needs_served(args));
     // A saved folder the path rule refuses is never opened: an output under its text is refused
     // by that text alone, before any work.
-    if let Some(doc) = refused_by_text(args, &by_text, s) {
+    if let Some(doc) = refused_by_text(args, &by_text, s, &dos_target) {
         return doc;
     }
+    // Every command but help and version reads the window's settings and its folders: none of
+    // them is opened while one of VibeServe's own folders is not on this PC.
+    let own_off_pc = !own_folders(s).iter().all(|p| on_this_pc(p));
     let world = core::World { places: s, probe: &*s.probe, write, protected: Protected::from_checked(&own, s.protect_system), elevated: s.elevated, cwd: s.cwd.clone() };
     let now = (s.now_ms)();
     let prepare = |p: &core::Parsed| {
@@ -786,6 +792,7 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
         prepare(p, now)
     };
     core::execute(&APP, args, &world, prepare, |l: Line, call: &Call| match l {
+        Line::Status | Line::Path(_) | Line::Syslog(_) if own_off_pc => Outcome::fail(Failure::refused("One of VibeServe's own folders is not on this PC (this user's profile is kept on a server), so the window's settings and folders were not read.", PROFILE_OFF_PC)),
         Line::Status => Outcome::ok(status_cmd(s, call)),
         Line::Path(r) => Outcome::ok(path_cmd(&r, s, call)),
         Line::Syslog(q) => syslog_cmd(&q, s, now, call),
@@ -807,13 +814,15 @@ fn needs_served(args: &[OsString]) -> bool {
 /// comes back in the second list, refused by its text (`refused_by_text`).
 fn protected_folders(s: &Services, served: bool) -> (Vec<Checked>, Vec<PathBuf>) {
     let (mut own, mut by_text) = (Vec::new(), Vec::new());
-    for p in [&s.paths.config, &s.paths.local_data, &s.paths.default_root] {
-        match guard::check_path(p, &s.cwd, s) {
-            Ok(c) => own.push(c),
-            Err(_) => by_text.push(p.clone()),
+    for p in own_folders(s) {
+        // One not on this PC (a profile kept on a server) is never opened: text only.
+        match guard::check_path(&p, &s.cwd, s) {
+            Ok(c) if on_this_pc(&p) => own.push(c),
+            _ => by_text.push(p),
         }
     }
-    if served {
+    // The settings are read only from a settings folder on this PC.
+    if served && on_this_pc(&s.paths.config) {
         let (prefs, _) = read_prefs(s);
         let (c, t) = served_folders(&prefs, s);
         own.extend(c);
@@ -852,17 +861,116 @@ fn served_folders(p: &crate::Prefs, s: &Services) -> (Vec<Checked>, Vec<PathBuf>
 /// `--out` under one of `folders` (saved folders the path rule refused), judged by text alone and
 /// answered as core answers an output in the app's own folders (`own_folder`, exit 1); None when
 /// it is not, or the line is wrong (core says so).
-fn refused_by_text(args: &[OsString], folders: &[PathBuf], s: &Services) -> Option<(String, i32)> {
+fn refused_by_text(args: &[OsString], folders: &[PathBuf], s: &Services, table: &dyn Fn(u16) -> Option<Vec<u16>>) -> Option<(String, i32)> {
     if folders.is_empty() {
         return None;
     }
     let p = core::parse(&APP, args).ok()?;
     let given = PathBuf::from(p.text("--out")?);
     let at = if given.is_absolute() { given.clone() } else { s.cwd.join(&given) };
-    guard::inside_by_text(&at, folders).then(|| {
+    // A drive letter mapped to the share such a folder is on is that share (`inside_by_share`).
+    (guard::inside_by_text(&at, folders) || inside_by_share(&at, folders, table)).then(|| {
         let f = core::file_refusal(&APP, "--out", &[".json"], &given, guard::Refusal::OwnFolder);
         (core::render::<J>(&APP, s.elevated, Some(p.name()), None, Some(&f)), 1)
     })
+}
+
+// ---------- the app's own folders, judged by their text ----------
+
+/// Why a command that reads VibeServe's own folders did nothing: one of them is not on this PC
+/// (this user's profile is kept on a server, also through a drive letter mapped to it), and
+/// nothing there is opened.
+pub const PROFILE_OFF_PC: &str = "profile_off_pc";
+
+/// VibeServe's own folders: its settings, its local data (the syslog files by default) and the
+/// default root.
+fn own_folders(s: &Services) -> [PathBuf; 3] {
+    [s.paths.config.clone(), s.paths.local_data.clone(), s.paths.default_root.clone()]
+}
+
+/// No server at all, not even a mapped one: the app's own folders are judged as if none were
+/// known, so one on a share is refused by its text, never contacted (a drive letter mapped to a
+/// share passes the text and is refused by the guard's walk, which asks Windows' drive table,
+/// never the share).
+struct NoServer;
+
+impl Places for NoServer {
+    fn remembered(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn connected(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Whether one of the app's own folders is on this PC, nothing contacted: its text by the path
+/// rule with no server known, then the guard's walk from the drive down (a junction onto a folder
+/// of a local drive is judged and passed, nothing followed). Not there at all is on this PC (the
+/// window makes it there); every other answer of the walk (a share, a mapped drive, a symbolic
+/// link, a junction onto anything else, Windows' own error) is not.
+pub fn on_this_pc(p: &Path) -> bool {
+    let Ok(c) = guard::check_path(p, Path::new(""), &NoServer) else { return false };
+    matches!(guard::walk(&c, guard::WalkRules { junctions: true, ..guard::WalkRules::default() }), Ok(_) | Err(guard::WalkRefusal::Missing { .. }))
+}
+
+/// What Windows' drive table says a drive letter is (`QueryDosDeviceW` on `X:`: the table of this
+/// logon session, read locally; nothing is opened or contacted): its first target, as units.
+fn dos_target(letter: u16) -> Option<Vec<u16>> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    let name = [letter, u16::from(b':'), 0];
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: a NUL-ended device name and a buffer of the length given.
+    let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(n);
+    buf.truncate(end);
+    Some(buf)
+}
+
+/// A path's text for comparing with a folder off this PC, nothing opened: absolute and verbatim
+/// (`cli_guard::verbatim`, text), the verbatim prefix taken off (`\\?\UNC\srv` is `\\srv`), a drive
+/// letter that `table` maps to a share written as that share (`\Device\LanmanRedirector\;Z:…\srv\
+/// share`, the newer `\Device\Mup\;LanmanRedirector\;Z:…\srv\share`, `\??\UNC\srv\share` for a
+/// `subst` onto one) and a `subst` onto a local path followed (at most four times), then lower
+/// case with no trailing separator.
+fn share_key(p: &Path, table: &dyn Fn(u16) -> Option<Vec<u16>>) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let starts = |v: &[u16], pre: &str| v.len() >= pre.len() && String::from_utf16_lossy(&v[..pre.encode_utf16().count()]).eq_ignore_ascii_case(pre);
+    let mut v: Vec<u16> = guard::verbatim(p, Path::new("")).as_os_str().encode_wide().collect();
+    for _ in 0..4 {
+        if starts(&v, r"\\?\UNC\") {
+            v = [w(r"\\"), v[8..].to_vec()].concat();
+        } else if starts(&v, r"\\?\") {
+            v = v[4..].to_vec();
+        }
+        let letter = v.len() >= 2 && v[1] == u16::from(b':') && v[0] < 128 && (v[0] as u8).is_ascii_alphabetic();
+        let Some(target) = letter.then(|| table(v[0])).flatten() else { break };
+        let rest = v[2..].to_vec();
+        if starts(&target, r"\??\UNC\") {
+            v = [w(r"\\"), target[8..].to_vec(), rest].concat();
+            break;
+        }
+        if starts(&target, r"\??\") {
+            v = [target[4..].to_vec(), rest].concat();
+            continue;
+        }
+        // A redirector's name for the drive: the share follows its `\;X:<id>` part.
+        let t = String::from_utf16_lossy(&target);
+        if let Some(at) = t.rfind(r"\;").and_then(|i| t[i + 2..].find('\\').map(|j| i + 2 + j + 1)) {
+            v = [w(r"\\"), w(&t[at..]), rest].concat();
+        }
+        break;
+    }
+    String::from_utf16_lossy(&v).to_lowercase().trim_end_matches('\\').to_string()
+}
+
+/// `path` is one of `folders` or inside one, by text only (`share_key`, whole parts).
+fn inside_by_share(path: &Path, folders: &[PathBuf], table: &dyn Fn(u16) -> Option<Vec<u16>>) -> bool {
+    let k = share_key(path, table);
+    folders.iter().map(|f| share_key(f, table)).any(|f| !f.is_empty() && (k == f || k.strip_prefix(&f).is_some_and(|r| r.starts_with('\\'))))
 }
 
 // ---------- the window's settings, read only ----------
