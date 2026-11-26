@@ -23,6 +23,7 @@ pub mod listen;
 pub mod logview;
 pub mod paths;
 pub mod prefs;
+pub mod store_lock;
 pub mod syslog;
 pub mod text;
 pub mod tftp;

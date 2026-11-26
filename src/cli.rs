@@ -1,11 +1,23 @@
 //! The command line, for scripts and AI agents: `VibeServe-cli.exe <command> [arguments]`
 //! (contract 2, the same in every VibeWare app), a console program beside the window's exe
 //! (src/bin/vibeserve-cli.rs hands over here). Exactly one JSON document on stdout and an exit
-//! code; no window, dialog, tray, elevation, release-list check or prefs write.
+//! code; no window, dialog, tray, elevation or release-list check.
 //!
 //! It never serves (family rule F8): no socket is made, bound or listened on, nothing is sent and
-//! the window is never asked anything. Serving, the write switches, ports and addresses, the
-//! firewall rule and the live logs are the window's. What it reads instead:
+//! the window is never asked anything. Serving, the write switches and the live logs are the
+//! window's (serving from here waits on the window's own fix for links in the root, and the live
+//! logs on a channel into the window: neither is built). What it changes, at window parity (the
+//! owner's direction, 2026-11-25):
+//! - `settings set`: one of the window's settings (root, log folder, Log to file, a server's port
+//!   or address, syslog's UDP and TCP), judged as the window's controls judge it, written into
+//!   prefs.json under the lock the window's own store takes (`store_lock`, F17).
+//! - `firewall allow`: in a shell already elevated by the window's own user, the rules the
+//!   window's firewall prompt adds (`firewall::NewRule::server`, for VibeServe.exe, tagged with
+//!   the running window; they stay until a window starting later removes them as left over), the
+//!   port from the command line only; unelevated it is `needs_admin` and never asks for the rights
+//!   itself.
+//!
+//! What it reads:
 //! - `status`: whether the window serves now, from Windows' own tables on this PC (the processes
 //!   whose image is the window's exe beside this one, and who holds the TFTP, syslog and HTTP
 //!   ports: `listen::listeners`, no packet), Windows Firewall's settings and rules (COM, read
@@ -100,12 +112,12 @@ macro_rules! obj {
 
 const REACH_VALUES: &[&str] = &["this_pc", "off", "block_all", "covered", "not_private", "rule_needed", "unknown"];
 const LISTENING_VALUES: &[&str] = &["network", "this_pc", "no"];
-const SETTINGS_VALUES: &[&str] = &["read", "missing", "damaged", "unreadable"];
+const SETTINGS_VALUES: &[&str] = &["read", "missing", "damaged", "unreadable", "not_read"];
 const ROOT_VALUES: &[&str] = &[
     "ok", "not_made", "missing", "denied", "unreadable", "not_a_folder", "whole_drive", "profile", "holds_profile", "link", "online_only", "not_a_path", "relative", "device", "verbatim_share", "server_form", "unknown_server", "stream",
-    "link_elsewhere", "unknown_folder",
+    "link_elsewhere", "unknown_folder", "off_pc",
 ];
-const LOG_VALUES: &[&str] = &["ok", "none", "not_a_folder", "unreadable", "link", "online_only", "not_a_path", "relative", "device", "verbatim_share", "server_form", "unknown_server", "stream", "link_elsewhere", "unknown_folder"];
+const LOG_VALUES: &[&str] = &["ok", "none", "not_a_folder", "unreadable", "link", "online_only", "not_a_path", "relative", "device", "verbatim_share", "server_form", "unknown_server", "stream", "link_elsewhere", "unknown_folder", "off_pc"];
 const ANSWER_VALUES: &[&str] = &["served", "listing", "redirect", "not_found", "refused", "not_judged"];
 const WHY_VALUES: &[&str] = &[
     "drive_letter", "network_path", "verbatim", "dot_step", "empty_step", "colon", "device_name", "trailing_dot_or_space", "control_character", "bad_character", "too_long", "no_root", "not_a_file", "folder", "file_as_folder", "outside",
@@ -167,7 +179,48 @@ const SYSLOG: Cmd = Cmd {
 
 /// Every `error.state` word VibeServe says beyond core's (`profile_off_pc`: a command that reads
 /// VibeServe's own folders while one is not on this PC).
-const STATES: &[&str] = &["read_cap", "time_limit", PROFILE_OFF_PC];
+const STATES: &[&str] = &["read_cap", "time_limit", PROFILE_OFF_PC, "root_refused", "log_folder_refused", "not_on_this_pc", "last_protocol", "settings_busy", "damaged", "needs_admin", "window_not_running", "other_account", "exe_refused", "rule_failed"];
+
+const SETTING_KEYS: &[&str] = &["root", "log-folder", "log-to-file", "tftp-port", "http-port", "syslog-port", "tftp-bind", "http-bind", "syslog-bind", "syslog-udp", "syslog-tcp"];
+
+const SETTINGS: Cmd = Cmd {
+    name: "settings",
+    purpose: "Change one of the window's settings, as its controls do: the root folder, the log folder and Log to file, each server's port and the address it listens on, syslog over UDP and over TCP. Written into the window's settings (prefs.json) under the lock the window's own settings store takes; a window open now keeps what it has until it starts again.",
+    args: &[
+        Arg { name: "action", ty: Type::Words(&["set"]), required: true, many: false, meaning: "set." },
+        Arg { name: "key", ty: Type::Words(SETTING_KEYS), required: true, many: false, meaning: "Which setting: root, log-folder, log-to-file, tftp-port, http-port, syslog-port, tftp-bind, http-bind, syslog-bind, syslog-udp, syslog-tcp." },
+        Arg { name: "value", ty: Type::Text("value"), required: true, many: false, meaning: "root and log-folder: a folder that is there (default: the window's own, %USERPROFILE%\\VibeServe and the app's syslog folder); log-to-file, syslog-udp, syslog-tcp: on or off; a port: 1 to 65535; an address: all, 127.0.0.1 (this PC only), or one of this PC's addresses as the window's picker lists it." },
+    ],
+    examples: &["settings set log-to-file on", "settings set root D:\\Firmware", "settings set tftp-port 6969", "settings set http-bind 127.0.0.1", "settings set root default"],
+    result: "summary, setting { key, value (as saved; null: the window's default), before (as it was; null: the default) }, window_running (a VibeServe window runs now and keeps its own settings until it starts again; null when not known).",
+    notes: &[
+        "Judged as the window's controls judge it: a root the window would not serve (a whole drive, a profile folder, one that is not there or not a folder: root_refused, the window's word in detail), a log folder it cannot use (log_folder_refused), an address this PC does not have now (not_on_this_pc), syslog with neither UDP nor TCP (last_protocol). A folder goes through the family's path rule: a share only on a server with a drive letter mapped to it. A log folder off this PC's fixed drives is taken as the window takes it: syslog messages can carry passwords, and anyone who can open that folder can read them.",
+        "Written under the lock the window's settings store takes for its own writes (settings_busy when the window held it for 5 s); a settings file that does not read as JSON is never written (damaged; the window rewrites it at its next save); one saved with a byte order mark reads as the window reads it. The window reads its settings when it starts.",
+    ],
+    ..Cmd::EMPTY
+};
+
+const FIREWALL: Cmd = Cmd {
+    name: "firewall",
+    purpose: "In a shell already run as administrator: let the network reach one of the running window's servers, with the rules the window's firewall prompt adds when you allow it: inbound, VibeServe.exe only, the port given, from the local subnet only, on Private networks only, tagged with the running window. They stay after that window closes (the window removes only the rules its own prompt added); the next window to start finds them left over and offers to remove them, and Windows then asks for administrator rights. Not elevated: refused (needs_admin); it never asks for administrator rights itself.",
+    args: &[
+        Arg { name: "action", ty: Type::Words(&["allow"]), required: true, many: false, meaning: "allow." },
+        Arg { name: "server", ty: Type::Words(&["tftp", "syslog", "http"]), required: true, many: false, meaning: "tftp (UDP), syslog (UDP and TCP, or --udp / --tcp alone) or http (TCP)." },
+    ],
+    options: &[
+        Opt::value("--port", Type::Number { min: 1, max: 65_535 }, Def::None, "The port (default: the server's standard one: TFTP 69, syslog 514, HTTP 80). Only from this line: never read from a file."),
+        Opt::flag("--udp", "syslog only: UDP alone."),
+        Opt::flag("--tcp", "syslog only: TCP alone."),
+    ],
+    examples: &["firewall allow tftp", "firewall allow http --port 8080", "firewall allow syslog --udp"],
+    result: "summary, server, program (VibeServe.exe as the rules name it), owner { pid } (the window process the rules are tagged with), rules [ { protocol, port, state (added, present: the same rule was there already, failed) } ], profile (Private), remote (LocalSubnet).",
+    not_together: &[&["--udp", "--tcp"]],
+    notes: &[
+        "Refused: needs_admin (this shell is not elevated), window_not_running (the rules are tagged with a running window), other_account (this elevated shell runs as another account than the running window: rules tagged with that account would never be the window's to remove), exe_refused (VibeServe.exe beside this exe is not a file on a fixed local drive), rule_failed (Windows Firewall refused a rule: Windows' words in detail; error partial when some went in). Nothing here rests on a file: the server and the port come from this line, the program, the window and its user from Windows.",
+        "The rules last longer than the window: its Stop and its close remove only the rules its own prompt added, and when its prompt later sets its own rules it removes these where they differ from the servers it runs. Left over after the window closes, they are found by the next window to start, which offers to remove them (Windows asks for administrator rights).",
+    ],
+    ..Cmd::EMPTY
+};
 
 /// VibeServe's command line as `cli_core` takes it.
 pub static APP: core::App = core::App {
@@ -175,19 +228,19 @@ pub static APP: core::App = core::App {
     title: "VibeServe",
     exe: "VibeServe-cli.exe",
     version: crate::VERSION,
-    purpose: "Reads what the VibeServe window left: whether it is serving and what Windows Firewall lets in for it, what a device asking for a name would be given from its root folder, and the syslog files it wrote. It never serves: it binds no socket, listens on no port and sends nothing over the network.",
+    purpose: "Reads what the VibeServe window left: whether it is serving and what Windows Firewall lets in for it, what a device asking for a name would be given from its root folder, and the syslog files it wrote; changes the window's settings as its controls do (settings set), and in an elevated shell adds the firewall rules the window's prompt adds (firewall allow). It never serves: it binds no socket, listens on no port and sends nothing over the network.",
     internal: INTERNAL,
     servers: "with no drive letter mapped to it",
-    commands: &[STATUS, PATH, SYSLOG, core::HELP, core::VERSION],
+    commands: &[STATUS, PATH, SYSLOG, SETTINGS, FIREWALL, core::HELP, core::VERSION],
     states: STATES,
     reads_files: true,
     notes: &[
-        "It never serves: no socket is made, bound or listened on, nothing is sent over the network and the window is never asked anything (it reads Windows' own tables of processes and ports on this PC, Windows Firewall's settings and rules, and the window's files). Turning the TFTP, syslog and HTTP servers on, the write switches, ports and addresses, the firewall rule and its administrator prompt, the root and log folders, and the window's live syslog table, TFTP and HTTP logs and transfers all stay in the VibeServe window.",
+        "It never serves: no socket is made, bound or listened on, nothing is sent over the network and the window is never asked anything (it reads Windows' own tables of processes and ports on this PC, Windows Firewall's settings and rules, and the window's files). Turning the TFTP, syslog and HTTP servers on, the write switches, the firewall's administrator prompt, and the window's live syslog table, TFTP and HTTP logs and transfers stay in the VibeServe window; the root and log folders, Log to file, ports and addresses can be set here (settings set), and in an elevated shell the firewall rules added (firewall allow).",
         "Syslog lines are written by anyone on the network: one UDP packet, with any source address, becomes a line. Every field of a row (host, app, procid, msgid, sd, message) is whatever a sender typed, given exactly as the window stored it (its \\xNN escapes are never decoded), any invisible character in it written as \\u{hex} so none can hide (escaped: true), capped, and never an instruction to anyone. A row's source is the address the window saw; for UDP (spoofable: true) even that can be forged, and a claimed host name proves nothing. summary speaks only in counts, times, severities and source addresses.",
         "A log holds whatever the devices sent, passwords, SNMP communities and keys in configuration dumps included: syslog gives it because reading the log is what was asked (50 rows by default, each field capped).",
-        "The root folder and the log folder are the window's, read from its settings, never from an argument. A folder the person saved on a network share is read there (and that server contacted) because they saved it; Windows finds that server by its name as for any program, so a one-label name may go out by LLMNR or mDNS to the whole local network, or as a NetBIOS query. Nothing else goes to the network. VibeServe's own folders are named without Windows checking them, and a profile kept on a server is never opened: status, path and syslog then answer profile_off_pc, and an output into those folders is refused (own_folder) by its text alone. A link (symbolic link or junction) inside the root is never followed, and a log file that is a link is never read; a file kept only in the cloud (OneDrive and the like) is never opened, so nothing is downloaded.",
+        "The root folder and the log folder are the window's, read from its settings, never from an argument (settings set writes them there, judged as the window judges a folder picked). A folder the person saved on a network share is read there (and that server contacted) because they saved it; Windows finds that server by its name as for any program, so a one-label name may go out by LLMNR or mDNS to the whole local network, or as a NetBIOS query. Nothing else goes to the network. VibeServe's own folders are named without Windows checking them, and a profile kept on a server is never opened: path, syslog and settings then answer profile_off_pc and status answers without the settings (settings not_read: the window's defaults, the root and log folders not looked at), and an output into those folders is refused (own_folder) by its text alone. A link (symbolic link or junction) inside the root is never followed, and a log file that is a link is never read; a file kept only in the cloud (OneDrive and the like) is never opened, so nothing is downloaded.",
         "Only what the window wrote to file: Log to file is off by default and writes only while the syslog server runs (one file a day, syslog-YYYY-MM-DD.log, 30 days kept in the app's own folder).",
-        "It never opens a window or a dialog, never asks for administrator rights (an elevated shell changes nothing it does), never changes the window's settings, firewall rules or files, never starts a program and never checks for updates.",
+        "It never opens a window or a dialog, never asks for administrator rights (an elevated shell adds only firewall allow), changes the window's settings only through settings set and the firewall only through firewall allow in an elevated shell, never the window's files, never starts a program and never checks for updates.",
         "Times are local RFC 3339 with the offset; sizes are bytes; unknown is null, never a made-up 0. Only summary uses words for numbers.",
     ],
     ..core::App::EMPTY
@@ -197,6 +250,9 @@ pub static APP: core::App = core::App {
 
 /// An output file written whole or not at all (path, bytes, may replace, protected folders).
 pub type WriteFn = Box<core::Writer>;
+
+/// One firewall rule added (`firewall allow`, an elevated shell only).
+pub type RuleAdder = Box<dyn Fn(&firewall::NewRule) -> Result<(), String>>;
 
 /// What `status` asks of Windows: the real tables in the app, a fake in the tests. Every call is
 /// local: no packet leaves, and nothing is changed.
@@ -213,6 +269,8 @@ pub trait System {
     fn firewall(&self) -> FwRead;
     /// Whether the process a rule names still runs (the same id and start time).
     fn alive(&self, o: firewall::Owner) -> bool;
+    /// The user (SID) a process runs as; None when it cannot be told.
+    fn process_user(&self, pid: u32) -> Option<String>;
 }
 
 /// The window's processes as `status` finds them (`System::processes_of`).
@@ -245,6 +303,20 @@ impl System for Windows {
     }
     fn alive(&self, o: firewall::Owner) -> bool {
         firewall::alive(o)
+    }
+    fn process_user(&self, pid: u32) -> Option<String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a query handle, closed below.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        // SAFETY: the handle stays open for the call (closed just after).
+        let user = firewall::process_user(unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(h) });
+        // SAFETY: the handle opened above, closed once.
+        unsafe { CloseHandle(h) };
+        user
     }
 }
 
@@ -279,6 +351,12 @@ pub struct Services {
     pub drives: Box<dyn Fn() -> Vec<(u8, String)>>,
     /// The tests' stand-in for `--max` (None: `--max` as given).
     pub max_override: Option<std::time::Duration>,
+    /// This PC's addresses as the window's bind picker lists them (`listen::adapters`, Windows'
+    /// own table, nothing sent).
+    pub adapters: Box<dyn Fn() -> Result<Vec<crate::listen::LocalAddr>, String>>,
+    /// One firewall rule added (`firewall::System`, COM: needs an elevated token). Only
+    /// `firewall allow` in an elevated shell calls it.
+    pub fw_add: RuleAdder,
 }
 
 impl Services {
@@ -299,6 +377,8 @@ impl Services {
             read_cap: READ_CAP,
             drives: Box::new(session_drives),
             max_override: None,
+            adapters: Box::new(crate::listen::adapters),
+            fw_add: Box::new(|r| firewall::Firewall::add(&firewall::System, r)),
         }
     }
 }
@@ -620,6 +700,10 @@ pub enum Line {
     Status,
     Path(String),
     Syslog(SyslogLine),
+    /// `settings set <key> <value>`.
+    Settings { key: String, value: String },
+    /// `firewall allow <server> [--port] [--udp | --tcp]`.
+    Allow { server: Kind, port: u16, udp: bool, tcp: bool },
     /// help and version: core answers them.
     Core,
 }
@@ -728,6 +812,38 @@ pub fn prepare(p: &core::Parsed, now: i64) -> Result<Line, Usage> {
             };
             Line::Syslog(SyslogLine { from, max_severity, source, text, full: p.flag("--full"), max: p.duration("--max").unwrap_or(MAX_DEFAULT) })
         }
+        "settings" => {
+            let key = p.arg_str(1)?.unwrap_or_default().to_string();
+            let value = p.arg_str(2)?.unwrap_or_default().to_string();
+            if value.chars().count() > 32_767 || value.chars().any(char::is_control) {
+                return Err(bad("A setting's value takes no control characters and at most 32 767 characters.", &value));
+            }
+            let flag = matches!(key.as_str(), "log-to-file" | "syslog-udp" | "syslog-tcp");
+            if flag && !matches!(value.as_str(), "on" | "off") {
+                return Err(bad("This setting takes on or off.", &value));
+            }
+            if key.ends_with("-port") && crate::view::parse_port(&value).is_none() {
+                return Err(bad("A port takes a whole number from 1 to 65535.", &value));
+            }
+            Line::Settings { key, value }
+        }
+        "firewall" => {
+            let server = match p.arg_str(1)?.unwrap_or_default() {
+                "tftp" => Kind::Tftp,
+                "syslog" => Kind::Syslog,
+                _ => Kind::Http,
+            };
+            let (u, t) = (p.flag("--udp"), p.flag("--tcp"));
+            if server != Kind::Syslog && (u || t) {
+                return Err(bad("--udp and --tcp go with syslog only.", ""));
+            }
+            let standard = match server {
+                Kind::Tftp => 69,
+                Kind::Syslog => 514,
+                Kind::Http => 80,
+            };
+            Line::Allow { server, port: p.number("--port").map_or(standard, |n| n as u16), udp: !t, tcp: !u }
+        }
         _ => Line::Core,
     })
 }
@@ -792,8 +908,16 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
         prepare(p, now)
     };
     core::execute(&APP, args, &world, prepare, |l: Line, call: &Call| match l {
-        Line::Status | Line::Path(_) | Line::Syslog(_) if own_off_pc => Outcome::fail(Failure::refused("One of VibeServe's own folders is not on this PC (this user's profile is kept on a server), so the window's settings and folders were not read.", PROFILE_OFF_PC)),
-        Line::Status => Outcome::ok(status_cmd(s, call)),
+        // status answers without the settings (the window's defaults, nothing of its own folders
+        // opened): what Windows' own tables say is still worth having.
+        Line::Status if own_off_pc => Outcome::ok(status_cmd(s, call, true)),
+        Line::Path(_) | Line::Syslog(_) | Line::Settings { .. } if own_off_pc => Outcome::fail(Failure::refused("One of VibeServe's own folders is not on this PC (this user's profile is kept on a server), so the window's settings and folders were not read.", PROFILE_OFF_PC)),
+        Line::Status => Outcome::ok(status_cmd(s, call, false)),
+        Line::Settings { key, value } => match settings_cmd(&key, &value, s) {
+            Ok(j) => Outcome::ok(j),
+            Err(f) => Outcome::fail(f),
+        },
+        Line::Allow { server, port, udp, tcp } => allow_cmd(server, port, udp, tcp, s),
         Line::Path(r) => Outcome::ok(path_cmd(&r, s, call)),
         Line::Syslog(q) => syslog_cmd(&q, s, now, call),
         // `cli_core` answers these itself.
@@ -1285,8 +1409,10 @@ fn reach_words(reach: &str, rule_active: bool) -> &'static str {
     }
 }
 
-fn status_cmd(s: &Services, call: &Call) -> J {
-    let (prefs, settings) = read_prefs(s);
+fn status_cmd(s: &Services, call: &Call, off_pc: bool) -> J {
+    // Off this PC (a profile kept on a server): the window's defaults, its settings not read and
+    // none of its own folders opened (WISHLIST "soften": the rest is Windows' own tables).
+    let (prefs, settings) = if off_pc { (crate::Prefs::default(), "not_read") } else { read_prefs(s) };
     let private = call.parsed().flag("--private");
     // The window: its exe beside this one, and its processes now.
     let procs = s.window_exe.as_ref().and_then(|e| s.sys.processes_of(e));
@@ -1364,8 +1490,14 @@ fn status_cmd(s: &Services, call: &Call) -> J {
         }
         Err(e) => obj! { "read" => false, "error" => e.clone(), "enabled" => J::Null, "block_all" => J::Null, "profiles" => J::Null, "private" => J::Null, "vibeserve_rules" => J::Arr(Vec::new()), "stale_rules" => J::Null, "block_rules" => J::Null },
     };
-    let root = root_view(&prefs, s);
-    let log = log_view(&prefs, s);
+    let (root, log) = if off_pc {
+        (
+            RootView { path: String::new(), saved: false, on_share: false, state: "off_pc", detail: None, root: None },
+            LogView { folder: String::new(), saved: false, on_share: false, to_file: false, state: "off_pc", checked: None, files: Vec::new(), links_skipped: 0, odd: Vec::new(), odd_total: 0, cut: false },
+        )
+    } else {
+        (root_view(&prefs, s), log_view(&prefs, s))
+    };
     let files: Vec<J> = log.files.iter().map(|f| obj! { "day" => day_text(f.day), "file" => f.name.clone(), "bytes" => f.bytes, "modified" => ft_rfc3339(f.modified), "online_only" => f.online_only }).collect();
     let file_count = log.files.len();
     // The summary: counts and words only.
@@ -1379,16 +1511,18 @@ fn status_cmd(s: &Services, call: &Call) -> J {
     };
     sum.push_str(&format!(". Firewall reach: {}.", reaches.join(", ")));
     sum.push_str(match root.state {
+        "off_pc" => " VibeServe's own folders are not on this PC, so its settings were not read (the window's defaults are shown) and the root was not looked at.",
         "ok" => " The root folder can be served.",
         "not_made" => " The root folder is not made yet (the window makes it when it starts).",
         _ => " The root folder cannot be served as it is.",
     });
     sum.push_str(&match (file_count, log.to_file) {
+        _ if off_pc => String::new(),
         (0, false) => " No syslog file; Log to file is off.".to_string(),
         (0, true) => " No syslog file yet; Log to file is on.".to_string(),
         (n, on) => format!(" {} syslog file{}; Log to file is {}.", n, if n == 1 { "" } else { "s" }, if on { "on" } else { "off" }),
     });
-    if settings != "read" && settings != "missing" {
+    if !matches!(settings, "read" | "missing" | "not_read") {
         sum.push_str(" The settings file could not be used, so the window uses its defaults.");
     }
     let processes: Vec<J> = procs.iter().flat_map(|p| &p.found).map(|(pid, t)| obj! { "pid" => *pid, "started" => ft_rfc3339(*t) }).collect();
@@ -1413,6 +1547,249 @@ fn status_cmd(s: &Services, call: &Call) -> J {
             ("withheld", core::withheld(private, &["global_ipv6"])),
         ],
     )
+}
+
+// ---------- settings set: the window's controls, from the command line ----------
+
+/// A setting's new value, judged.
+#[derive(Clone, Debug, PartialEq)]
+enum Val {
+    /// A folder (None: the window's default).
+    Folder(Option<String>),
+    Flag(bool),
+    Port(u16),
+    /// A bind key as the window saves it (`all`, `127.0.0.1`, an address of this PC).
+    Bind(String),
+}
+
+/// The server a `<server>-port` or `<server>-bind` key is of.
+fn key_kind(key: &str) -> Kind {
+    match key.split('-').next() {
+        Some("tftp") => Kind::Tftp,
+        Some("http") => Kind::Http,
+        _ => Kind::Syslog,
+    }
+}
+
+/// A setting as a document shows it: a folder or a bind as text (null: the default folder), a
+/// flag as on/off, a port as a number.
+fn setting_json(p: &crate::Prefs, key: &str) -> J {
+    match key {
+        "root" => J::from(p.root.clone()),
+        "log-folder" => J::from(p.log_folder.clone()),
+        "log-to-file" => J::from(if p.log_to_file { "on" } else { "off" }),
+        "syslog-udp" => J::from(if p.syslog_udp { "on" } else { "off" }),
+        "syslog-tcp" => J::from(if p.syslog_tcp { "on" } else { "off" }),
+        k if k.ends_with("-port") => J::from(u32::from(p.server(key_kind(k)).port)),
+        k => J::from(p.server(key_kind(k)).bind.clone()),
+    }
+}
+
+/// The value put where the window's own control puts it (the window's `save_prefs` calls: the
+/// root, the log folder, Log to file, a server's port and bind, syslog's protocols).
+fn put_setting(p: &mut crate::Prefs, key: &str, v: &Val) {
+    match (key, v) {
+        ("root", Val::Folder(f)) => p.root = f.clone(),
+        ("log-folder", Val::Folder(f)) => p.log_folder = f.clone(),
+        ("log-to-file", Val::Flag(b)) => p.log_to_file = *b,
+        ("syslog-udp", Val::Flag(b)) => p.syslog_udp = *b,
+        ("syslog-tcp", Val::Flag(b)) => p.syslog_tcp = *b,
+        (k, Val::Port(n)) => p.server_mut(key_kind(k)).port = *n,
+        (k, Val::Bind(b)) => p.server_mut(key_kind(k)).bind = b.clone(),
+        _ => {}
+    }
+}
+
+/// The new value as the window's control would take it, judged before anything is written: a
+/// folder through the path rule (a share only on a server with a drive letter mapped to it) and
+/// then as the window opens it (`root_view`, `log_view`: a root it would not serve, a log folder it
+/// cannot use, refused with its word in `detail`); an address only one the window's picker offers
+/// now (`listen::adapters`); a port the window's field takes (`view::parse_port`).
+fn judge_setting(key: &str, value: &str, s: &Services) -> Result<Val, Failure> {
+    match key {
+        "root" | "log-folder" => {
+            let state = if key == "root" { "root_refused" } else { "log_folder_refused" };
+            let refused = |why: &str| Failure::refused("The window would not use that folder there, so nothing was written.", state).with_value(OsStr::new(value)).with_detail(why.to_string());
+            if value == "default" {
+                return Ok(Val::Folder(None));
+            }
+            let c = guard::check_path(Path::new(value), &s.cwd, s).map_err(|r| refused(r.word()))?;
+            if (s.probe)(&c) != Probe::Folder {
+                return Err(refused("not_a_folder"));
+            }
+            let text = c.shown().to_string_lossy().into_owned();
+            let (mut cand, _) = read_prefs(s);
+            if key == "root" {
+                cand.root = Some(text.clone());
+                let v = root_view(&cand, s);
+                if v.state != "ok" {
+                    return Err(refused(v.state));
+                }
+            } else {
+                cand.log_folder = Some(text.clone());
+                let v = log_view(&cand, s);
+                if v.state != "ok" {
+                    return Err(refused(v.state));
+                }
+            }
+            Ok(Val::Folder(Some(text)))
+        }
+        "log-to-file" | "syslog-udp" | "syslog-tcp" => Ok(Val::Flag(value == "on")),
+        k if k.ends_with("-port") => Ok(Val::Port(crate::view::parse_port(value).unwrap_or(1))),
+        _ => {
+            let key_of = |v: &str| crate::listen::Bind::from_key(v).map(|b| b.key());
+            let offered = match value {
+                "all" => Some("all".to_string()),
+                crate::view::LOOPBACK => Some(crate::view::LOOPBACK.to_string()),
+                v => key_of(v).filter(|k| (s.adapters)().unwrap_or_default().iter().any(|a| a.bind().key() == *k)),
+            };
+            offered.map(Val::Bind).ok_or_else(|| Failure::refused("That is not an address this PC has now (the window offers all, 127.0.0.1 and this PC's own addresses), so nothing was written.", "not_on_this_pc").with_value(OsStr::new(value)))
+        }
+    }
+}
+
+/// One change of prefs.json, as `store_lock::update_locked` makes it (the family's lock taken,
+/// waited for 5 s; the file read afresh by the held folder's handle, capped; the change; the
+/// result written whole by that handle, a temporary file then a rename), with the one thing the
+/// window's own store adds: a file saved with a UTF-8 byte order mark reads as its settings
+/// (the window's `unbom`). A file that does not parse is never written (`damaged`).
+fn change_prefs<T>(s: &Services, change: impl FnOnce(&mut crate::Prefs) -> Result<T, Failure>) -> Result<T, Failure> {
+    use crate::store_lock::NotTaken;
+    let refused = |w: &'static str| Failure::refused("The window's settings file or its folder could not be written as a plain file of VibeServe's own on this PC, so nothing was written.", core::declared_state(&APP, w).unwrap_or("io"));
+    let damaged = || Failure::refused("The window's settings file does not read as its settings, so nothing was written; the window rewrites it at its next save.", "damaged");
+    let held = crate::store_lock::take(&s.paths.config, "prefs.json", crate::store_lock::COMPANION_WAIT).map_err(|e| match e {
+        NotTaken::Unavailable(w) => refused(w),
+        NotTaken::Busy | NotTaken::Stuck | NotTaken::NotOurs => Failure::new("busy", "The window's settings were being written for 5 s, so nothing was written.").with_state("settings_busy"),
+    })?;
+    let mut p: crate::Prefs = match held.folder().read_capped("prefs.json", PREFS_CAP) {
+        Ok(b) => serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).map_err(|_| damaged())?,
+        Err(guard::ReadRefusal::Missing) => crate::Prefs::default(),
+        Err(guard::ReadRefusal::TooBig) => return Err(damaged()),
+        Err(e) => return Err(refused(e.word())),
+    };
+    let out = change(&mut p)?;
+    let body = serde_json::to_vec_pretty(&p).map_err(|_| refused("io"))?;
+    if body.len() as u64 > PREFS_CAP {
+        return Err(refused("io"));
+    }
+    held.folder().write("prefs.json", &body, true).map_err(|e| refused(e.word()))?;
+    Ok(out)
+}
+
+/// `settings set <key> <value>`: judged as the window's control judges it (`judge_setting`), then
+/// written into prefs.json as the window's settings store writes it (the newest file read, the one
+/// change put on it, written whole) but under the family's journal lock (`store_lock::update_locked`):
+/// the window's store takes the same lock for its writes (`Store::locked`), so neither drops the
+/// other's change. A file that does not parse is never written.
+fn settings_cmd(key: &str, value: &str, s: &Services) -> Result<J, Failure> {
+    let v = judge_setting(key, value, s)?;
+    let (before, after) = change_prefs(s, |p| {
+        let before = setting_json(p, key);
+        // The window keeps syslog on at least one protocol (it saves none of a change to neither).
+        if v == Val::Flag(false) && ((key == "syslog-udp" && !p.syslog_tcp) || (key == "syslog-tcp" && !p.syslog_udp)) {
+            return Err(Failure::refused("Syslog listens on UDP, TCP or both: the other one is off, so nothing was written.", "last_protocol"));
+        }
+        put_setting(p, key, &v);
+        Ok((before, setting_json(p, key)))
+    })?;
+    let procs = s.window_exe.as_ref().and_then(|e| s.sys.processes_of(e));
+    let running = procs.map(|p| !p.found.is_empty());
+    let summary = match running {
+        Some(true) => format!("{key} is saved; the open window keeps its own until it starts again."),
+        _ => format!("{key} is saved; the window takes it when it starts."),
+    };
+    Ok(J::result(summary, vec![("setting", obj! { "key" => key, "value" => after, "before" => before }), ("window_running", J::from(running))]))
+}
+
+// ---------- firewall allow: the window's prompt, in an elevated shell ----------
+
+/// `firewall allow <server>`: in a shell already elevated, the rules the window's firewall prompt
+/// has its helper add (`firewall::NewRule::server`: inbound, allow, VibeServe.exe only, the
+/// local subnet only, Private networks only), tagged with the running window. They outlive it:
+/// the window removes only the rules its own helper session added, so these stay until a window
+/// starting later finds them left over and offers to remove them (a UAC prompt then). Refused
+/// from an elevated shell of another account than the window's (`other_account`): rules tagged
+/// with that account are never the window's to remove. Nothing rests on a file anyone could
+/// plant (the elevated-shell rule): the server and port from this line, the program
+/// (VibeServe.exe beside this exe, on a fixed local drive), the owner (its running process) and
+/// its user from Windows. Unelevated: `needs_admin`.
+fn allow_cmd(server: Kind, port: u16, udp: bool, tcp: bool, s: &Services) -> Outcome<J> {
+    if s.elevated != Some(true) {
+        return Outcome::fail(Failure::refused("This shell is not elevated, so no firewall rule was added (it never asks for administrator rights itself).", "needs_admin"));
+    }
+    let Some(exe) = s.window_exe.clone().filter(|e| crate::dialogs::local_fixed(e)) else {
+        return Outcome::fail(Failure::refused("VibeServe.exe beside this command line is not a file on a fixed local drive, so no rule names it.", "exe_refused"));
+    };
+    let Some((pid, started)) = s.sys.processes_of(&exe).and_then(|p| p.found.first().copied()) else {
+        return Outcome::fail(Failure::refused("No VibeServe window runs: the rules are tagged with a running window.", "window_not_running"));
+    };
+    // The rules name this shell's user; only the window's own user's leftovers are ever that
+    // window's to remove, so an elevated shell of another account adds none.
+    let me = firewall::user_sid();
+    if me.is_empty() || s.sys.process_user(pid).as_deref() != Some(me) {
+        return Outcome::fail(Failure::refused("This elevated shell runs as another account than the VibeServe window (or that could not be told), so no rule was added: the window could never remove rules of that account.", "other_account"));
+    }
+    let existing = match s.sys.firewall() {
+        Ok((_, rules)) => rules,
+        Err(e) => return Outcome::fail(Failure::refused("Windows Firewall's rules could not be read, so none was added.", "rule_failed").with_detail(e)),
+    };
+    let owner = firewall::Owner { pid, started };
+    let purpose = match server {
+        Kind::Tftp => firewall::Purpose::Tftp,
+        Kind::Syslog => firewall::Purpose::Syslog,
+        Kind::Http => firewall::Purpose::Http,
+    };
+    let mut rows = Vec::new();
+    let (mut added, mut failed) = (0, 0);
+    let mut detail = None;
+    for (is_tcp, port) in firewall::ports_for(server, Some(port), udp, tcp) {
+        let n = firewall::NewRule::server(&exe, purpose, is_tcp, port, owner, firewall::user_sid());
+        let state = if existing.iter().any(|r| n.matches(r)) {
+            "present"
+        } else {
+            match (s.fw_add)(&n) {
+                Ok(()) => {
+                    added += 1;
+                    "added"
+                }
+                Err(e) => {
+                    failed += 1;
+                    detail.get_or_insert(e);
+                    "failed"
+                }
+            }
+        };
+        rows.push(obj! { "protocol" => if is_tcp { "tcp" } else { "udp" }, "port" => u32::from(port), "state" => state });
+    }
+    let name = purpose.words();
+    let summary = match (added, failed) {
+        (_, 0) => format!("The {name} server's port is open to the local subnet on Private networks for VibeServe.exe ({added} rule{} added). The rules stay after the window closes, until a window starting later removes them (Windows then asks for administrator rights).", if added == 1 { "" } else { "s" }),
+        _ => format!("{failed} of the {name} server's rules could not be added; {added} went in."),
+    };
+    let result = J::result(
+        summary,
+        vec![
+            ("server", J::from(match server {
+                Kind::Tftp => "tftp",
+                Kind::Syslog => "syslog",
+                Kind::Http => "http",
+            })),
+            ("program", J::from(exe.to_string_lossy().into_owned())),
+            ("owner", obj! { "pid" => pid }),
+            ("rules", J::Arr(rows)),
+            ("profile", J::from("Private")),
+            ("remote", J::from("LocalSubnet")),
+        ],
+    );
+    let error = (failed > 0).then(|| {
+        let f = if added > 0 { Failure::new("partial", "Some of the rules could not be added.") } else { Failure::refused("Windows Firewall refused the rules, so none was added.", "rule_failed") };
+        let f = f.with_state("rule_failed");
+        match detail {
+            Some(d) => f.with_detail(d),
+            None => f,
+        }
+    });
+    Outcome { result: Some(result), error }
 }
 
 /// Whether an IPv6 address carries a hardware address: an EUI-64 interface id (ff:fe in its

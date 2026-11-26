@@ -63,7 +63,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // old binding is gone (`dev_probe`, review RRF-2).
     #[cfg(feature = "dev-hooks")]
     let paths = dev_probe(paths);
-    let prefs = vibeserve::prefs::Store::new(paths.config.join("prefs.json"));
+    let prefs = vibeserve::prefs::Store::new(paths.config.join("prefs.json")).locked();
     let ui = vibeserve::window(prefs.clone())?;
     // The one place that names the real release-list fetcher (tests/pe.rs checks it): every test
     // hands the controller a fake, so no test goes online. This exe's unit-test build has no

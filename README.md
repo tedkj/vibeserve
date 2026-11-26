@@ -48,7 +48,8 @@ that answers with one JSON document on stdout (exit code 0 done, 1 not done, 2 w
 line), so `$x = & VibeServe-cli.exe status` in PowerShell waits for it and captures the answer.
 `VibeServe-cli.exe help` describes every command, option, field and error code, so an agent that
 has never seen VibeServe can use it from that alone. Every answer says whether the command line
-ran `elevated` (it never elevates itself, and needs no admin rights for anything). `--out
+ran `elevated` (it never elevates itself; only `firewall allow` needs a shell you already
+elevated). `--out
 <file.json>` also writes the document to a file, on every outcome but a wrong command line; it is
 refused before any work when its name does not end in `.json`, when its folder does not exist,
 when it would land in VibeServe's own data folders, the root folder or the log folder (an output
@@ -57,9 +58,9 @@ folder, or when a file is already there (unless `--overwrite`). A refusal carrie
 `error.state`, never advice.
 
 It never serves. It makes, binds and listens on no socket, sends nothing over the network and
-asks the window nothing: it reads what the window left. Turning the servers on, the write
-switches, ports and addresses, the firewall rule (and its prompt), the root and log folders, and
-the window's live syslog table, TFTP and HTTP logs stay in the window.
+asks the window nothing: it reads what the window left, and changes what you could change in the
+window's settings. Turning the servers on, the write switches, the firewall's prompt, and the
+window's live syslog table, TFTP and HTTP logs stay in the window.
 
 | Command | What it does |
 |---|---|
@@ -68,9 +69,23 @@ the window's live syslog table, TFTP and HTTP logs stay in the window.
 | `status [--limit 31] [--private]` | Whether the window is serving now and on what (which of its processes hold the TFTP, syslog and HTTP ports, on which addresses, from Windows' own tables), what Windows Firewall lets in for `VibeServe.exe` (the window's own judgement, `reach`, and whether its rule is active), the root folder and whether it can be served, and the syslog files; global IPv6 addresses masked unless `--private` |
 | `path <request> [--limit 100]` | What a device asking for that name would get, by TFTP and by HTTP: resolved under the root by the servers' own validator and open, never leaving it; a file's size, time and type, or a folder's listing, never a byte of content |
 | `syslog [--day 2026-11-23 \| --since 22:00] [--severity warning] [--source 10.0.0.1] [--match text] [--limit 50] [--full] [--max 110s]` | The syslog files the window wrote, newest first, filtered as its syslog tab filters, repeats from one source collapsed to one row with a count |
+| `settings set <key> <value>` | One of the window's settings, as its controls set it: `root`, `log-folder`, `log-to-file`, `tftp-port`, `http-port`, `syslog-port`, `tftp-bind`, `http-bind`, `syslog-bind`, `syslog-udp`, `syslog-tcp` |
+| `firewall allow <tftp\|syslog\|http> [--port N] [--udp\|--tcp]` | In a shell you already elevated (as the account the window runs as): the rules the window's firewall prompt adds (VibeServe.exe only, the local subnet, Private networks), tagged with the running window |
 
-The root and the log folder come from the window's settings, never from an argument; one you
-saved on a network share is read there because you saved it. `path` takes the name as a TFTP
+`settings set` judges a value as the window's controls do (a root the window would not serve, an
+address this PC does not have, syslog on neither UDP nor TCP are refused with a word) and writes
+it into the window's `prefs.json` under the lock the window's own settings store takes, so neither
+drops the other's change; an open window keeps its own settings until it starts again. With Log to
+file on, `syslog` has files to read. `firewall allow` takes the port from its own line only (never
+from a file), refuses unless the shell is elevated (`needs_admin`) or a window runs to own the
+rules (`window_not_running`) or the shell runs as another account than the window
+(`other_account`), and never asks for administrator rights itself. The rules stay after the
+window closes (the window removes only the rules its own prompt added): the next window to start
+finds them left over and offers to remove them, and Windows then asks for administrator rights.
+
+The root and the log folder come from the window's settings (`settings set` writes them there),
+never from an argument of `status`, `path` or `syslog`; one you saved on a network share is read
+there because you saved it. `path` takes the name as a TFTP
 client sends it, or an HTTP path with its %-escapes decoded; a link (symbolic link or junction) on
 the way is named and never followed, and a file kept only in the cloud is never opened. Syslog
 lines are written by anyone on your network (one UDP packet with any source address is a line):

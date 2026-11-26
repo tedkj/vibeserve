@@ -34,6 +34,9 @@ pub struct Store<T> {
     aside: Arc<AtomicBool>,
     /// A garbled file was kept aside and replaced that nobody has told the user about yet.
     garbled_new: Arc<AtomicBool>,
+    /// Every write runs under the file's lock (`store_lock`, F17): prefs.json, which the command
+    /// line also writes (`settings set`).
+    locked: bool,
 }
 
 impl<T> Clone for Store<T> {
@@ -47,6 +50,7 @@ impl<T> Clone for Store<T> {
             noted: self.noted.clone(),
             aside: self.aside.clone(),
             garbled_new: self.garbled_new.clone(),
+            locked: self.locked,
         }
     }
 }
@@ -122,7 +126,17 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'sta
             noted: Default::default(),
             aside: Default::default(),
             garbled_new: Default::default(),
+            locked: false,
         }
+    }
+
+    /// This store's writes take the file's lock (`store_lock::for_window`): a file the command
+    /// line writes too. Held by it for the whole wait: nothing is written and the changes wait for
+    /// the next write (as for a file that cannot be read right now); where no lock can be made
+    /// (a folder the guard refuses), the file is written as before.
+    pub fn locked(mut self) -> Store<T> {
+        self.locked = true;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -132,7 +146,19 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'sta
     /// The prefs, defaults when missing, garbled or unreadable now. Reads only; a garbled file
     /// is noted (`broken`) and kept aside by the first write.
     pub fn load(&self) -> T {
-        let v = match std::fs::read(&self.path) {
+        // A sharing violation (32) is tried again for about 100 ms: the command line's write
+        // (`settings set`, under the lock) keeps the file it renamed into place open a moment.
+        let mut tries = 0;
+        let read = loop {
+            match std::fs::read(&self.path) {
+                Err(e) if e.raw_os_error() == Some(32) && tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                r => break r,
+            }
+        };
+        let v = match read {
             Ok(b) => serde_json::from_slice(unbom(&b)).unwrap_or_else(|_| {
                 self.broken.store(true, Ordering::Relaxed);
                 self.noted.store(true, Ordering::SeqCst);
@@ -174,6 +200,16 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'sta
         if n == 0 {
             return;
         }
+        let _held = if self.locked {
+            match crate::store_lock::for_window(&self.path) {
+                Ok(h) => h,
+                // Busy, or a read-only file planted at the lock's name: nothing written, the
+                // changes wait (the next change or the exit tries again).
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
         let base = match std::fs::read(&self.path) {
             Ok(b) => match serde_json::from_slice::<T>(unbom(&b)) {
                 Ok(v) => Some(v),
