@@ -37,7 +37,16 @@ pub struct Store<T> {
     /// Every write runs under the file's lock (`store_lock`, F17): prefs.json, which the command
     /// line also writes (`settings set`).
     locked: bool,
+    /// A write was refused by a read-only file planted at the lock's name (`Blocked::NotOurs`, one
+    /// the window cannot clear; a writable one it clears itself): the changes wait in memory.
+    not_ours: Arc<AtomicBool>,
+    /// `not_ours` was told (once, until a write goes through again).
+    not_ours_told: Arc<AtomicBool>,
 }
+
+/// The window's words for a read-only file planted at the settings' lock name (the family's
+/// sentence, as VibeRename's).
+pub const NOT_OURS: &str = "prefs.json.lock is not VibeServe's; remove it, or the settings are not saved.";
 
 impl<T> Clone for Store<T> {
     fn clone(&self) -> Self {
@@ -51,6 +60,8 @@ impl<T> Clone for Store<T> {
             aside: self.aside.clone(),
             garbled_new: self.garbled_new.clone(),
             locked: self.locked,
+            not_ours: self.not_ours.clone(),
+            not_ours_told: self.not_ours_told.clone(),
         }
     }
 }
@@ -127,6 +138,8 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'sta
             aside: Default::default(),
             garbled_new: Default::default(),
             locked: false,
+            not_ours: Default::default(),
+            not_ours_told: Default::default(),
         }
     }
 
@@ -181,6 +194,12 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'sta
         self.garbled_new.swap(false, Ordering::SeqCst)
     }
 
+    /// Whether a write was refused by a read-only file planted at the lock's name (`NOT_OURS`)
+    /// and the window has not said so yet: true once, until a write goes through again.
+    pub fn take_not_ours(&self) -> bool {
+        self.not_ours.load(Ordering::Relaxed) && !self.not_ours_told.swap(true, Ordering::Relaxed)
+    }
+
     /// One change of this window's: kept until it is in the file, and written now (`flush`). Call
     /// it off the UI thread (it reads the file).
     pub fn change(&self, f: Change<T>) {
@@ -203,9 +222,15 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'sta
         let _held = if self.locked {
             match crate::store_lock::for_window(&self.path) {
                 Ok(h) => h,
-                // Busy, or a read-only file planted at the lock's name: nothing written, the
-                // changes wait (the next change or the exit tries again).
-                Err(_) => return,
+                // Busy: nothing written, the changes wait (the next change or the exit tries
+                // again).
+                Err(crate::store_lock::Blocked::Busy) => return,
+                // A read-only file planted there: never written until it is gone; the changes
+                // wait in memory and the window says so once (`take_not_ours`).
+                Err(crate::store_lock::Blocked::NotOurs) => {
+                    self.not_ours.store(true, Ordering::Relaxed);
+                    return;
+                }
             }
         } else {
             None
@@ -232,6 +257,8 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'sta
         if ok {
             lock(&self.changes).drain(..n);
             *lock(&self.own) = v;
+            self.not_ours.store(false, Ordering::Relaxed);
+            self.not_ours_told.store(false, Ordering::Relaxed);
             // Kept aside and replaced: now it is true to say so (unless it is the one told at start).
             if self.aside.swap(false, Ordering::SeqCst) && !self.noted.load(Ordering::SeqCst) {
                 self.garbled_new.store(true, Ordering::SeqCst);

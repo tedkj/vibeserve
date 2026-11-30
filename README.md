@@ -175,9 +175,10 @@ A real run against a test folder (its path shortened), trimmed where it says `..
 }
 ```
 
-It never opens a window or a dialog, never asks for administrator rights, never changes the
-window's settings, firewall rules or files, never starts a program and never checks for updates.
-`VibeServe.exe` itself is unchanged.
+It never opens a window or a dialog, never asks for administrator rights itself, changes the
+window's settings only through `settings set` and adds a firewall rule only through `firewall
+allow` in an already-elevated shell, never starts a program and never checks for updates. It
+does not serve files or receive logs: that stays the window's.
 
 ## Download
 

@@ -52,7 +52,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::activity::Kind;
-use crate::cli_core::{self as core, Arg, Call, Cmd, Def, Failure, J, Opt, Outcome, Type, Usage};
+use crate::cli_core::{self as core, Arg, Call, Cmd, Def, Failure, J, Opt, Outcome, PROFILE_OFF_PC, Type, Usage};
 use crate::cli_guard::{self as guard, Checked, Places, Probe, Protected};
 use crate::firewall::{self, FwRead, Need};
 use crate::paths::{self, Found, Miss, Refused, RootError};
@@ -412,7 +412,7 @@ impl Places for Saved<'_> {
 
 /// The app's own folders, as the window has them (`host::paths_unverified`: named without Windows
 /// checking them, so a profile redirected to a share is never contacted to find them; their text
-/// is judged where they are used, `protected_folders`, `on_this_pc`), or a dev home's in a
+/// is judged where they are used, `protected_folders`, `cli_guard::on_this_pc`), or a dev home's in a
 /// dev-hooks build with VIBESERVE_DEV_HOME set, exactly as the window's `main` takes it.
 pub fn folders() -> crate::host::Paths {
     #[allow(unused_mut)]
@@ -875,15 +875,15 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
     // or that writes an output (B-Serve-2): help, version and a syslog read without --out touch
     // neither (a root saved on \\nas\pub is not contacted by help).
     let (own, by_text) = protected_folders(s, needs_served(args));
-    // A saved folder the path rule refuses is never opened: an output under its text is refused
-    // by that text alone, before any work.
-    if let Some(doc) = refused_by_text(args, &by_text, s, &dos_target) {
-        return doc;
-    }
     // Every command but help and version reads the window's settings and its folders: none of
     // them is opened while one of VibeServe's own folders is not on this PC.
-    let own_off_pc = !own_folders(s).iter().all(|p| on_this_pc(p));
+    let own_off_pc = !own_folders(s).iter().all(|p| guard::on_this_pc(p));
     let world = core::World { places: s, probe: &*s.probe, write, protected: Protected::from_checked(&own, s.protect_system), elevated: s.elevated, cwd: s.cwd.clone() };
+    // An own folder off this PC, or a saved folder the path rule refuses, is never opened: an
+    // output under its text is refused by that text alone, before any work (core's rule).
+    if let Some(doc) = core::off_pc_refusal(&APP, args, &world, &by_text) {
+        return doc;
+    }
     let now = (s.now_ms)();
     let prepare = |p: &core::Parsed| {
         // Live checks only: a panic on purpose, to see the hook answer (pe.rs). Never in a shipped
@@ -935,18 +935,21 @@ fn needs_served(args: &[OsString]) -> bool {
 /// The folders no output goes into, each through the path rule (`Protected::from_checked`): the
 /// app's own (`config`, `local_data`, the default root), and with `served` the folders the window
 /// serves from and logs to (`served_folders`). A folder the path rule refuses is never opened and
-/// comes back in the second list, refused by its text (`refused_by_text`).
+/// comes back in the second list, refused by its text (`cli_core::off_pc_refusal`). VibeServe
+/// keeps this split itself (not `cli_guard::protected_on_pc`): the folders it serves from and
+/// logs to are protected too, and every one goes through the path rule before `Protected` opens
+/// it (`Protected::from_checked`).
 fn protected_folders(s: &Services, served: bool) -> (Vec<Checked>, Vec<PathBuf>) {
     let (mut own, mut by_text) = (Vec::new(), Vec::new());
     for p in own_folders(s) {
         // One not on this PC (a profile kept on a server) is never opened: text only.
         match guard::check_path(&p, &s.cwd, s) {
-            Ok(c) if on_this_pc(&p) => own.push(c),
+            Ok(c) if guard::on_this_pc(&p) => own.push(c),
             _ => by_text.push(p),
         }
     }
     // The settings are read only from a settings folder on this PC.
-    if served && on_this_pc(&s.paths.config) {
+    if served && guard::on_this_pc(&s.paths.config) {
         let (prefs, _) = read_prefs(s);
         let (c, t) = served_folders(&prefs, s);
         own.extend(c);
@@ -961,7 +964,7 @@ fn protected_folders(s: &Services, served: bool) -> (Vec<Checked>, Vec<PathBuf>)
 /// file's folder, as the window serves it) and protected by identity and by text, the folder as
 /// checked (its verbatim form; the text compare reads it as written). One it refuses is never
 /// opened and comes back in the second list: an output under its text is refused by text
-/// (`refused_by_text`).
+/// (`cli_core::off_pc_refusal`).
 fn served_folders(p: &crate::Prefs, s: &Services) -> (Vec<Checked>, Vec<PathBuf>) {
     let places = saved(p, s);
     let (mut own, mut by_text) = (Vec::new(), Vec::new());
@@ -982,119 +985,16 @@ fn served_folders(p: &crate::Prefs, s: &Services) -> (Vec<Checked>, Vec<PathBuf>
     (own, by_text)
 }
 
-/// `--out` under one of `folders` (saved folders the path rule refused), judged by text alone and
-/// answered as core answers an output in the app's own folders (`own_folder`, exit 1); None when
-/// it is not, or the line is wrong (core says so).
-fn refused_by_text(args: &[OsString], folders: &[PathBuf], s: &Services, table: &dyn Fn(u16) -> Option<Vec<u16>>) -> Option<(String, i32)> {
-    if folders.is_empty() {
-        return None;
-    }
-    let p = core::parse(&APP, args).ok()?;
-    let given = PathBuf::from(p.text("--out")?);
-    let at = if given.is_absolute() { given.clone() } else { s.cwd.join(&given) };
-    // A drive letter mapped to the share such a folder is on is that share (`inside_by_share`).
-    (guard::inside_by_text(&at, folders) || inside_by_share(&at, folders, table)).then(|| {
-        let f = core::file_refusal(&APP, "--out", &[".json"], &given, guard::Refusal::OwnFolder);
-        (core::render::<J>(&APP, s.elevated, Some(p.name()), None, Some(&f)), 1)
-    })
-}
-
 // ---------- the app's own folders, judged by their text ----------
-
-/// Why a command that reads VibeServe's own folders did nothing: one of them is not on this PC
-/// (this user's profile is kept on a server, also through a drive letter mapped to it), and
-/// nothing there is opened.
-pub const PROFILE_OFF_PC: &str = "profile_off_pc";
+//
+// The shared block (`cli_guard::on_this_pc`, `cli_core::off_pc_refusal`, `PROFILE_OFF_PC`): an own
+// folder not on this PC (this user's profile kept on a server, also through a drive letter
+// mapped to it) is never opened.
 
 /// VibeServe's own folders: its settings, its local data (the syslog files by default) and the
 /// default root.
 fn own_folders(s: &Services) -> [PathBuf; 3] {
     [s.paths.config.clone(), s.paths.local_data.clone(), s.paths.default_root.clone()]
-}
-
-/// No server at all, not even a mapped one: the app's own folders are judged as if none were
-/// known, so one on a share is refused by its text, never contacted (a drive letter mapped to a
-/// share passes the text and is refused by the guard's walk, which asks Windows' drive table,
-/// never the share).
-struct NoServer;
-
-impl Places for NoServer {
-    fn remembered(&self) -> Vec<String> {
-        Vec::new()
-    }
-    fn connected(&self) -> Vec<String> {
-        Vec::new()
-    }
-}
-
-/// Whether one of the app's own folders is on this PC, nothing contacted: its text by the path
-/// rule with no server known, then the guard's walk from the drive down (a junction onto a folder
-/// of a local drive is judged and passed, nothing followed). Not there at all is on this PC (the
-/// window makes it there); every other answer of the walk (a share, a mapped drive, a symbolic
-/// link, a junction onto anything else, Windows' own error) is not.
-pub fn on_this_pc(p: &Path) -> bool {
-    let Ok(c) = guard::check_path(p, Path::new(""), &NoServer) else { return false };
-    matches!(guard::walk(&c, guard::WalkRules { junctions: true, ..guard::WalkRules::default() }), Ok(_) | Err(guard::WalkRefusal::Missing { .. }))
-}
-
-/// What Windows' drive table says a drive letter is (`QueryDosDeviceW` on `X:`: the table of this
-/// logon session, read locally; nothing is opened or contacted): its first target, as units.
-fn dos_target(letter: u16) -> Option<Vec<u16>> {
-    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
-    let name = [letter, u16::from(b':'), 0];
-    let mut buf = vec![0u16; 1024];
-    // SAFETY: a NUL-ended device name and a buffer of the length given.
-    let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(n);
-    buf.truncate(end);
-    Some(buf)
-}
-
-/// A path's text for comparing with a folder off this PC, nothing opened: absolute and verbatim
-/// (`cli_guard::verbatim`, text), the verbatim prefix taken off (`\\?\UNC\srv` is `\\srv`), a drive
-/// letter that `table` maps to a share written as that share (`\Device\LanmanRedirector\;Z:…\srv\
-/// share`, the newer `\Device\Mup\;LanmanRedirector\;Z:…\srv\share`, `\??\UNC\srv\share` for a
-/// `subst` onto one) and a `subst` onto a local path followed (at most four times), then lower
-/// case with no trailing separator.
-fn share_key(p: &Path, table: &dyn Fn(u16) -> Option<Vec<u16>>) -> String {
-    use std::os::windows::ffi::OsStrExt;
-    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-    let starts = |v: &[u16], pre: &str| v.len() >= pre.len() && String::from_utf16_lossy(&v[..pre.encode_utf16().count()]).eq_ignore_ascii_case(pre);
-    let mut v: Vec<u16> = guard::verbatim(p, Path::new("")).as_os_str().encode_wide().collect();
-    for _ in 0..4 {
-        if starts(&v, r"\\?\UNC\") {
-            v = [w(r"\\"), v[8..].to_vec()].concat();
-        } else if starts(&v, r"\\?\") {
-            v = v[4..].to_vec();
-        }
-        let letter = v.len() >= 2 && v[1] == u16::from(b':') && v[0] < 128 && (v[0] as u8).is_ascii_alphabetic();
-        let Some(target) = letter.then(|| table(v[0])).flatten() else { break };
-        let rest = v[2..].to_vec();
-        if starts(&target, r"\??\UNC\") {
-            v = [w(r"\\"), target[8..].to_vec(), rest].concat();
-            break;
-        }
-        if starts(&target, r"\??\") {
-            v = [target[4..].to_vec(), rest].concat();
-            continue;
-        }
-        // A redirector's name for the drive: the share follows its `\;X:<id>` part.
-        let t = String::from_utf16_lossy(&target);
-        if let Some(at) = t.rfind(r"\;").and_then(|i| t[i + 2..].find('\\').map(|j| i + 2 + j + 1)) {
-            v = [w(r"\\"), w(&t[at..]), rest].concat();
-        }
-        break;
-    }
-    String::from_utf16_lossy(&v).to_lowercase().trim_end_matches('\\').to_string()
-}
-
-/// `path` is one of `folders` or inside one, by text only (`share_key`, whole parts).
-fn inside_by_share(path: &Path, folders: &[PathBuf], table: &dyn Fn(u16) -> Option<Vec<u16>>) -> bool {
-    let k = share_key(path, table);
-    folders.iter().map(|f| share_key(f, table)).any(|f| !f.is_empty() && (k == f || k.strip_prefix(&f).is_some_and(|r| r.starts_with('\\'))))
 }
 
 // ---------- the window's settings, read only ----------

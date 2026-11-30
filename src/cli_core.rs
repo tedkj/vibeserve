@@ -20,8 +20,9 @@
 //!   marks its run file failed), `on_refused` runs when core refuses a hidden command (the
 //!   background copy) before its body could (the app tells `start`: `cli_runs::refuse_start`;
 //!   its arguments are unvalidated: judge the run id, write only inside the app's own folder).
-//!   Each must return within a short bound (a couple of seconds at most: waiting that long for a
-//!   save already under way is fine), never wait on anything unbounded, never panic, never print;
+//!   Each must return within a short bound that the run module it calls sets and keeps (a few
+//!   seconds: waiting for a save already under way is fine; core itself promises no figure),
+//!   never wait on anything unbounded, never panic, never print;
 //!   a panic inside `on_panic` aborts the process (Rust aborts a panic inside a panic hook), after
 //!   the document is out. The hooks are plain `fn`s, so `App` stays a static table: one that needs
 //!   the app's services (its runs folder) reads them from a `static` `std::sync::OnceLock` the app
@@ -139,7 +140,12 @@
 //! object, `more` on the result); `runs_summary` / `runs_result` (`runs`' "N runs; the newest M
 //! listed, K of them going on", files skipped counted apart); `started`, `process_started`,
 //! `same_process` and `parse_rfc3339` (F26: a process is its pid and its start, RFC 3339 with
-//! milliseconds, read back by the same rule).
+//! milliseconds, read back by the same rule); `csv_field` (a CSV field by the family's rule: quoted
+//! when needed, an apostrophe before a formula, the separator given); `PROFILE_OFF_PC` and
+//! `off_pc_refusal` (an output inside the app's own folders when they are on a server, refused by
+//! its text before `execute`; with `cli_guard::protected_on_pc`). An app that takes no
+//! `\\server\share` path at all leaves `App.servers` empty, and help says so plainly (its places
+//! must then know no server: `check_no_shares` in its tests).
 //!
 //! The standard dev-home proof, before any other live command of a dev-hooks build: the exe
 //! contains the text `VIBE<NAME>_DEV_HOME`, and `version --out <devhome>\local\probe.json` is
@@ -229,7 +235,11 @@ pub struct App {
     pub internal: &'static str,
     /// What a share on an unknown server is not, after "is on a network server ...": the app's
     /// own words for the servers it takes, the guard's known servers (`with no drive letter mapped
-    /// to it that VibeSpace has not scanned lately`).
+    /// to it that VibeSpace has not scanned lately`). Empty for an app that takes no
+    /// `\\server\share` path at all: help's path note and the `unknown_server` sentence then say
+    /// that plainly ("a \\server\share\... path is never taken"). Help says only what the
+    /// app's `Places` makes true: such an app gives `check_path` places that know no server at all
+    /// (`remembered` and `connected` both empty), and its tests prove it with `check_no_shares`.
     pub servers: &'static str,
     /// The commands, in help's order (`HELP` and `VERSION` among them).
     pub commands: &'static [Cmd],
@@ -245,15 +255,16 @@ pub struct App {
     /// help's notes; core adds one about the path rule and one about the parser.
     pub notes: &'static [&'static str],
     /// Run by the panic hook after the document is printed and written (the panic's place in the
-    /// code): a detached run marks its run file failed. It must return within a couple of seconds,
-    /// never wait on anything unbounded, never panic or print.
+    /// code): a detached run marks its run file failed. It must return within the run module's own
+    /// bound (`cli_runs`' panic mark: a few seconds; core promises no figure of its own), never
+    /// wait on anything unbounded, never panic or print.
     pub on_panic: Option<fn(Option<&str>)>,
     /// Run when core refuses a hidden command before its body runs (a usage error, a refused
     /// output file), with the arguments, the failure and the document: the background copy tells
     /// the `start` waiting for it. The arguments are UNVALIDATED (the line may have failed to
     /// parse): judge the run id yourself (`App.run_id`) and write only inside the app's own
-    /// folder. It must return within a couple of seconds, never wait on anything unbounded, never
-    /// panic or print.
+    /// folder. It must return within the run module's own bound (a few seconds; core promises no
+    /// figure of its own), never wait on anything unbounded, never panic or print.
     pub on_refused: Option<fn(&[OsString], &Failure, &str)>,
     /// Whether a text is one of this app's run ids (`Type::RunId`; `cli_runs::is_id`).
     pub run_id: Option<fn(&str) -> bool>,
@@ -1753,6 +1764,8 @@ fn file_sentence(app: &App, option: &str, allowed: &[&str], r: Refusal) -> Strin
         Refusal::Device => "names a device, not a file".to_string(),
         Refusal::VerbatimShare => "is a network path in the \\\\?\\UNC\\ form, which is not taken".to_string(),
         Refusal::ServerForm => "names its network server in a form that is not taken".to_string(),
+        // An app that takes no share path at all says so with an empty clause (`App.servers`).
+        Refusal::UnknownServer if app.servers.is_empty() => format!("is a \\\\server\\share path, which {t} does not take"),
         Refusal::UnknownServer => format!("is on a network server {}", app.servers),
         Refusal::Stream => "names an alternate data stream".to_string(),
         Refusal::Extension => {
@@ -1826,6 +1839,61 @@ pub fn role_refusal(app: &App, role: PathRole, label: &str, given: &Path, r: Ref
 /// that refuses one (`cli_guard::contains`): `refused`, `own_folder`, the path as given.
 pub fn holds_own_refusal(app: &App, label: &str, given: &Path) -> Failure {
     Failure::refused(format!("The {label} path holds {}'s own folders, so nothing was done.", app.title), Refusal::OwnFolder.word()).with_path(given)
+}
+
+/// The `error.state` of a command refused because the app's own folders are not on this PC (this
+/// user's profile is kept on a server); an app whose commands answer it declares it in
+/// `App.states` and writes its own sentence.
+pub const PROFILE_OFF_PC: &str = "profile_off_pc";
+
+/// The refusal of an output file inside one of the app's own folders that is NOT on this PC
+/// (`off_pc`: `cli_guard::protected_on_pc`'s second value), by its text alone
+/// (`cli_guard::inside_by_share`: case-blind, whole parts, a mapped drive letter through its share
+/// from this session's drive table), in core's shape (`refused`, `own_folder`), for the app to
+/// answer before `execute`, so nothing there is ever opened and the window's files can never be
+/// replaced through a share's spelling. In core's order: `--out` first (refused: not written),
+/// then the command's other output files (options, then positionals); the document of another
+/// refused file goes to `--out` when `--out` itself passes its checks (`world`'s probe, writer and
+/// protected folders), as core does; a started command's `--out` is its run file's place, so
+/// nothing is written then. None: core judges the line as always (a wrong line, a refused text and
+/// every other refusal stay core's). Every companion carried this as its own copy.
+pub fn off_pc_refusal(app: &App, args: &[OsString], world: &World, off_pc: &[PathBuf]) -> Option<(String, i32)> {
+    off_pc_refusal_with(app, args, world, off_pc, &guard::dos_target)
+}
+
+/// `off_pc_refusal` with the drive table given (tests: a fake table, as `inside_by_share_with`).
+pub fn off_pc_refusal_with(app: &App, args: &[OsString], world: &World, off_pc: &[PathBuf], table: &dyn Fn(u16) -> Option<Vec<u16>>) -> Option<(String, i32)> {
+    if off_pc.is_empty() {
+        return None;
+    }
+    let p = parse(app, args).ok()?;
+    let inside = |v: &OsStr| guard::check_path(Path::new(v), &world.cwd, world.places).is_ok_and(|c| guard::inside_by_share_with(c.as_path(), off_pc, table));
+    // Core names a started command by what started it.
+    let shown = p.via.map_or(p.name(), |w| w.name);
+    let refusal = |option: &str, allowed: &[&str], v: &OsStr| render::<()>(app, world.elevated, Some(shown), None, Some(&file_refusal(app, option, allowed, Path::new(v), Refusal::OwnFolder)));
+    let opts: Vec<&Opt> = p.command.options.iter().chain(p.via.map_or(&[][..], |w| w.options)).collect();
+    let has_out = opts.iter().any(|o| o.name == OUT.name) || (p.via.is_none() && !p.command.hidden);
+    let out = if has_out { p.text(OUT.name) } else { None };
+    if let Some(v) = out
+        && inside(v)
+    {
+        return Some((refusal(OUT.name, &[".json"], v), 1));
+    }
+    let mut files: Vec<(&str, &[&str], &OsStr)> = opts.iter().filter_map(|o| if let (Type::File(a), false) = (o.ty, o.name == OUT.name) { p.text(o.name).map(|v| (o.name, a, v)) } else { None }).collect();
+    // The command's own positionals, then the starting command's (as core's own list of output
+    // files has them).
+    let positionals = p.command.args.iter().zip(&p.args).chain(p.via.map_or(&[][..], |w| w.args).iter().zip(&p.via_args));
+    files.extend(positionals.filter_map(|(a, v)| if let Type::File(al) = a.ty { Some((a.name, al, v.as_os_str())) } else { None }));
+    let (option, allowed, v) = files.into_iter().find(|f| inside(f.2))?;
+    let doc = refusal(option, allowed, v);
+    if let (Some(o), None) = (out, p.via) {
+        // As core: `--out` is judged first; a refused `--out` is core's to answer.
+        let overwrite = p.given(OVERWRITE.name);
+        let c = guard::check_path(Path::new(o), &world.cwd, world.places).ok()?;
+        guard::check_output(&c, &[".json"], overwrite, &world.protected, world.probe).ok()?;
+        let _ = (world.write)(&c, doc.as_bytes(), overwrite, &world.protected);
+    }
+    Some((doc, 1))
 }
 
 /// An output file that could not be written at the end.
@@ -2310,11 +2378,16 @@ fn family_notes(app: &App) -> Vec<String> {
 }
 
 /// help's note on the path rule, in the guard's words, with the app's servers: the one note on it
-/// (an app adds none of its own).
+/// (an app adds none of its own). An app that takes no share path at all (`App.servers` empty)
+/// gets that said plainly instead of a server clause.
 fn path_note(app: &App) -> String {
+    let shares = if app.servers.is_empty() {
+        "and a relative path that becomes one; a \\\\server\\share\\... path is never taken (unknown_server)".to_string()
+    } else {
+        format!("a relative path that becomes one, and \\\\server\\share\\... unless it is on a server {} (unknown_server); server names are compared as text, never looked up", app.servers)
+    };
     format!(
-        "Paths are judged by their text before anything opens them. Taken: a drive path (X:\\... or \\\\?\\X:\\...; mapped network drives included; a drive alone, C:, is its root), a relative path that becomes one, and \\\\server\\share\\... unless it is on a server {} (unknown_server); server names are compared as text, never looked up. Refused outright: device and object paths (\\\\.\\, \\\\?\\GLOBALROOT, \\\\?\\X: alone, \\Device\\, any spelling of \\\\?\\ or \\\\.\\ with /, the pipe, mailslot and IPC$ shares, bare names such as CON: device), the \\\\?\\UNC\\ form (verbatim_share; write \\\\server\\share), servers written with @ such as @SSL (server_form), and a colon after the drive (stream). A path that, once opened, leads through a link to another drive or server than the one it names is refused before anything is read or written there (link_elsewhere), and so is one that cannot be opened to tell what is there (unknown_folder).",
-        app.servers
+        "Paths are judged by their text before anything opens them. Taken: a drive path (X:\\... or \\\\?\\X:\\...; mapped network drives included; a drive alone, C:, is its root), {shares}. Refused outright: device and object paths (\\\\.\\, \\\\?\\GLOBALROOT, \\\\?\\X: alone, \\Device\\, any spelling of \\\\?\\ or \\\\.\\ with /, the pipe, mailslot and IPC$ shares, bare names such as CON: device), the \\\\?\\UNC\\ form (verbatim_share; write \\\\server\\share), servers written with @ such as @SSL (server_form), and a colon after the drive (stream). A path that, once opened, leads through a link to another drive or server than the one it names is refused before anything is read or written there (link_elsewhere), and so is one that cannot be opened to tell what is there (unknown_folder)."
     )
 }
 
@@ -2396,6 +2469,17 @@ pub fn split_line(line: &str) -> Vec<String> {
     out
 }
 
+/// For the tests of an app that takes no share path (`App.servers` empty): its `Places` know no
+/// server at all, so `check_path` refuses every `\\server\share` path as help says (a mapped
+/// server in `connected` would otherwise be taken). Ok for an app with a server clause.
+pub fn check_no_shares(app: &App, places: &dyn Places) -> Result<(), String> {
+    if !app.servers.is_empty() {
+        return Ok(());
+    }
+    let (r, c) = (places.remembered(), places.connected());
+    if r.is_empty() && c.is_empty() { Ok(()) } else { Err(format!("App.servers is empty (help says no share path is taken) but the places know servers: remembered {r:?}, connected {c:?}")) }
+}
+
 /// The table is sound, and every example in it parses as its own command (each split as a shell
 /// would): for the app's tests. Every problem found, or Ok.
 pub fn check_examples(app: &App) -> Result<(), Vec<String>> {
@@ -2414,10 +2498,15 @@ fn endings_ok(allowed: &[&str]) -> bool {
 
 fn check_table(app: &App, prepare: &dyn Fn(&Parsed) -> Option<String>) -> Result<(), Vec<String>> {
     let mut bad: Vec<String> = Vec::new();
-    for (field, v) in [("name", app.name), ("title", app.title), ("exe", app.exe), ("version", app.version), ("purpose", app.purpose), ("internal", app.internal), ("servers", app.servers)] {
+    for (field, v) in [("name", app.name), ("title", app.title), ("exe", app.exe), ("version", app.version), ("purpose", app.purpose), ("internal", app.internal)] {
         if v.trim().is_empty() {
             bad.push(format!("App.{field} is empty"));
         }
+    }
+    // An empty server clause is the documented word of an app that takes no share path
+    // (`check_no_shares` proves its places); one of spaces only is a slip.
+    if !app.servers.is_empty() && app.servers.trim().is_empty() {
+        bad.push("App.servers is only white space".to_string());
     }
     for need in [HELP.name, VERSION.name] {
         if !app.commands.iter().any(|c| c.name == need) {
@@ -2839,6 +2928,25 @@ pub fn clean_name(name: &str, max: usize) -> String {
         }
     }
     kept.into_iter().collect()
+}
+
+/// One CSV field by the family's rule (the windows' own `CsvFormat::field`, for an app whose
+/// window writes no CSV of its own): quoted when it holds `sep`, a double quote, a line break or a
+/// space at either end (quotes inside doubled). Text from outside (`text` true: a name, a path, a
+/// label) that a spreadsheet would run as a formula (starting `=`, `+`, `-`, `@`, a tab or a
+/// carriage return) gets an apostrophe in front first; a number the app wrote itself (`text`
+/// false) is left as it is, so `-5` stays a number. `sep` is the list separator the file uses (`,`,
+/// or the locale's `;`).
+pub fn csv_field(v: &str, sep: &str, text: bool) -> String {
+    let mut v = v.to_string();
+    if text && v.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        v.insert(0, '\'');
+    }
+    if (!sep.is_empty() && v.contains(sep)) || v.contains(['"', '\r', '\n']) || v.starts_with(' ') || v.ends_with(' ') {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else {
+        v
+    }
 }
 
 /// `runs`' summary in the family's words: `seen` every file the runs listing counted (the files

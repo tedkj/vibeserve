@@ -1036,6 +1036,10 @@ impl App {
         if self.store.take_garbled() {
             self.toast("prefs.json was damaged: it is kept as prefs.json.broken, and this window's settings are saved in its place.", ToastKind::Error, None);
         }
+        // A read-only file planted at the settings' lock name: told once (the changes wait).
+        if self.store.take_not_ours() {
+            self.toast(crate::prefs::NOT_OURS, ToastKind::Error, None);
+        }
     }
 
     /// Let the prefs thread hand its last change to the store (at most two seconds), then write
