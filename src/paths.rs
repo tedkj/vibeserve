@@ -7,11 +7,13 @@
 //! extension (and their superscript-digit forms), trailing dots or spaces, control characters and
 //! the characters Windows does not allow in names.
 //!
-//! Then the file is opened from the root's final path (`\\?\` form, so no name is reinterpreted)
-//! and its own final path (`GetFinalPathNameByHandleW`) must lie inside the root's, compared
-//! component by component without regard to case: a junction, symlink, mount point or 8.3 alias
-//! that leads out is refused after the open, before a byte is read. Hidden and system files and
-//! folders are treated as not there.
+//! Then the file is reached from the root folder's handle one name at a time, each opened as
+//! itself relative to the folder above it (`Root::walk`, SERVE-W-1): a junction, symlink or mount
+//! point is read, never followed by Windows, and only a target inside the root is walked on, so
+//! one that leads out (another drive, `\\host\share`) is refused before anything there is
+//! touched. The opened file's own final path (`GetFinalPathNameByHandleW`) must still lie inside
+//! the root's, compared component by component without regard to case. Hidden and system files
+//! and folders are treated as not there.
 //!
 //! Writes create new files only: they stream into `<name>.<6 hex>.vstmp` beside the target (the 6
 //! hex are the transfer's own id), which is deleted by the system if the app dies (delete on
@@ -367,31 +369,8 @@ pub fn inside(outer: &[u16], inner: &[u16]) -> bool {
     o.len() <= i.len() && o.iter().zip(i.iter()).all(|(a, b)| same_name(a, b))
 }
 
-fn attributes(path: &[u16]) -> Option<u32> {
-    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
-    let w = wide_of(path);
-    // SAFETY: a NUL-terminated path.
-    let a = unsafe { GetFileAttributesW(w.as_ptr()) };
-    (a != INVALID_FILE_ATTRIBUTES).then_some(a)
-}
-
 const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
 const DIRECTORY: u32 = 0x10;
-
-/// Every step from below the root down to `fin` (both final paths) is neither hidden nor system.
-/// A step whose attributes cannot be read counts as hidden: unknown is not "fine".
-fn none_hidden(root: &[u16], fin: &[u16]) -> bool {
-    let r = components(root).len();
-    let parts = components(fin);
-    for n in (r + 1)..=parts.len() {
-        let prefix = parts[..n].join(&(b'\\' as u16));
-        match attributes(&prefix) {
-            Some(a) if a & HIDDEN_OR_SYSTEM == 0 => {}
-            _ => return false,
-        }
-    }
-    true
-}
 
 /// Why a root folder could not be opened (`Root::open_why`); `words` says it as the window does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -445,7 +424,6 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const OPEN_EXISTING: u32 = 3;
-const CREATE_NEW: u32 = 1;
 
 impl Root {
     /// Open the root folder, creating it (and its parents) first when `create` is set. It must
@@ -496,15 +474,12 @@ impl Root {
         final_path(&self.dir).map_err(|e| miss_of(&e))
     }
 
-    /// The final path of the folder that would hold `req` (its parts but the last), opened and
-    /// checked to lie inside the root and be neither hidden nor system.
+    /// The final path of what the walk opened, checked to lie inside the root (the walk itself
+    /// found every step neither hidden nor system).
     fn checked(&self, root: &[u16], f: &File) -> Result<Vec<u16>, Miss> {
         let fin = final_path(f).map_err(|e| miss_of(&e))?;
         if !inside(root, &fin) {
             return Err(Miss::Outside);
-        }
-        if !none_hidden(root, &fin) {
-            return Err(Miss::NotFound);
         }
         Ok(fin)
     }
@@ -520,15 +495,148 @@ impl Root {
         t
     }
 
+    /// SERVE-W-1: the file or folder `parts` names under the root (`root`, its final path), reached
+    /// one step at a time, each step opened as itself relative to the folder above it (never a
+    /// path from the drive, so Windows follows nothing on the way; a step that is not the last is
+    /// opened for its attributes only, so a folder held by another program or one whose listing
+    /// is denied is passed through as a whole path was). A link (junction, symbolic link, mount
+    /// point) is read, not followed: a target inside the root's own final path is walked, again
+    /// from the root, by the same steps; a volume mounted at a folder inside the root (a target
+    /// `\??\Volume{..}\` on one of this PC's own disks, which Windows names through that folder)
+    /// is walked from that volume's root; any other target (another folder, drive or computer,
+    /// `\\host\share`) is `Outside` before anything there is touched, or `NotFound` when it is a
+    /// folder of this PC's own disks that is not there (as a dangling link answered before).
+    /// Hidden and system steps are not there. The last step, found to be no link, is opened a
+    /// second time THROUGH ITS OWN HANDLE without the reparse flag (`access`, `share`, `flags`; a
+    /// file by `ReOpenFile`, a folder by an empty name relative to its handle), so a cloud
+    /// placeholder or anything else a filter keeps is read the ordinary way and a name swapped for
+    /// a link meanwhile is never what is opened. The two handles must name the same file.
+    ///
+    /// ON A SHARE (a root `\\?\UNC\...`, review round 3): an open "through a handle" goes to the
+    /// server by NAME (measured on the loopback share: after the name was swapped for a junction,
+    /// the empty-name reopen landed in the junction's target), so there nothing is reopened
+    /// without the reparse flag: a folder is served through the very handle that judged it, a file
+    /// through a second open of its name AS ITSELF (never followed) that must be no link and the
+    /// same file. A junction or a mount point stored on the server names the server's own disks
+    /// and is refused at once (`Outside`), never looked for on this PC.
+    fn walk(&self, root: &[u16], parts: &[String], access: u32, share: u32, flags: u32) -> Result<File, Miss> {
+        let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        let remote = root.len() >= unc.len() && same_name(&root[..unc.len()], &unc);
+        let sequential = if flags & 0x0800_0000 != 0 { 0x4 /* FILE_SEQUENTIAL_ONLY */ } else { 0 };
+        let mut todo: Vec<String> = parts.to_vec();
+        // Where the steps start: the root (None), or a volume mounted inside it (its root's handle
+        // and final path).
+        let mut base: Option<(File, Vec<u16>)> = None;
+        let mut links = 0usize;
+        'again: loop {
+            let base_path = base.as_ref().map_or(root.to_vec(), |b| b.1.clone());
+            if todo.is_empty() {
+                // The root itself (or the mounted volume's), a folder, shared every way: through
+                // its own held handle on this PC; on a share by its final path as itself, which
+                // must be no link and the root.
+                if !remote {
+                    return nt_reopen(base.as_ref().map_or(&self.dir, |b| &b.0), access, SHARE_ALL, 0x1 /* FILE_DIRECTORY_FILE */);
+                }
+                let f = create(root, access, SHARE_ALL, OPEN_EXISTING, flags | 0x0020_0000 /* open reparse point */).map_err(|e| miss_of(&e))?;
+                let (attrs, tag) = attr_tag(&f).map_err(|e| miss_of(&e))?;
+                if attrs & REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0 {
+                    return Err(Miss::Outside);
+                }
+                same_file(&self.dir, &f)?;
+                return Ok(f);
+            }
+            let mut cur: Option<File> = None;
+            for i in 0..todo.len() {
+                let last = i + 1 == todo.len();
+                // The look at the last step shares everything too (the second open below carries
+                // the sharing asked for).
+                let (acc, sh) = if last { (access, SHARE_ALL) } else { (FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL) };
+                let parent = cur.as_ref().or(base.as_ref().map(|b| &b.0)).unwrap_or(&self.dir);
+                let f = nt_rel(parent, &todo[i], acc, sh, FILE_OPEN_DISPOSITION, 0)?;
+                let (attrs, tag) = attr_tag(&f).map_err(|e| miss_of(&e))?;
+                if attrs & REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0 {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return Err(Miss::Outside);
+                    }
+                    let here = Self::target(&base_path, &todo[..i]);
+                    let rest = todo[i + 1..].to_vec();
+                    match link_target(&f, &here) {
+                        // A junction or mount point on a share names the server's own disks.
+                        _ if remote && tag == MOUNT_POINT => return Err(Miss::Outside),
+                        Some(Target::Path(t)) if inside(root, &t) => {
+                            let mut next = under(root, &t)?;
+                            next.extend(rest);
+                            todo = next;
+                            base = None;
+                        }
+                        // Never looked for on this PC when the link is a server's.
+                        Some(Target::Path(_)) | Some(Target::Volume(_)) if remote => return Err(Miss::Outside),
+                        Some(Target::Path(t)) => {
+                            // Another spelling of a place inside the root (an 8.3 name): judged by
+                            // where it really is, each step looked at as itself.
+                            let mut next = outside_or_inside(root, &t)?;
+                            next.extend(rest);
+                            todo = next;
+                            base = None;
+                        }
+                        Some(Target::Volume(v)) => {
+                            // The mount folder itself is judged as a whole path judged it.
+                            if attrs & HIDDEN_OR_SYSTEM != 0 {
+                                return Err(Miss::NotFound);
+                            }
+                            base = Some(mounted_inside(root, &v)?);
+                            todo = rest;
+                        }
+                        None => return Err(Miss::Outside),
+                    }
+                    continue 'again;
+                }
+                if attrs & HIDDEN_OR_SYSTEM != 0 || (!last && attrs & DIRECTORY == 0) {
+                    return Err(Miss::NotFound);
+                }
+                if last {
+                    TEST_BEFORE_SECOND_OPEN.with(|c| {
+                        if let Some(hook) = c.borrow_mut().as_mut() {
+                            hook();
+                        }
+                    });
+                    let dir = attrs & DIRECTORY != 0;
+                    let again = match (remote, dir) {
+                        // Through its own handle, no name: a folder by an empty name relative to
+                        // it, shared every way (a listing kept open never stands in an upload's
+                        // way); a file by `ReOpenFile`.
+                        (false, true) => nt_reopen(&f, access, SHARE_ALL, 0x1 /* FILE_DIRECTORY_FILE */)?,
+                        (false, false) => reopen(&f, access, share, flags).ok_or_else(|| miss_of(&std::io::Error::last_os_error()))?,
+                        // On a share: the folder handle that judged it.
+                        (true, true) => return Ok(f),
+                        // On a share: its name again, as itself, with the sharing asked for.
+                        (true, false) => {
+                            let g = nt_rel(parent, &todo[i], access, share, FILE_OPEN_DISPOSITION, FILE_NON_DIRECTORY | sequential)?;
+                            let (a, t) = attr_tag(&g).map_err(|e| miss_of(&e))?;
+                            if a & REPARSE_POINT != 0 && t & NAME_SURROGATE != 0 {
+                                return Err(Miss::Io("it changed while it was opened".into()));
+                            }
+                            g
+                        }
+                    };
+                    same_file(&f, &again)?;
+                    return Ok(again);
+                }
+                cur = Some(f);
+            }
+            unreachable!("the last step returns or starts again");
+        }
+    }
+
     /// Open what `req` names for reading: a file (with its size and time) or a folder.
     pub fn open_read(&self, req: &Request) -> Result<Found, Miss> {
         let root = self.final_path()?;
-        let target = Self::target(&root, &req.parts);
-        let f = create(&target, GENERIC_READ, 0x1 | 0x4 /* read, delete */, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | 0x0800_0000 /* sequential */).map_err(|e| miss_of(&e))?;
+        let f = self.walk(&root, &req.parts, GENERIC_READ, 0x1 | 0x4 /* read, delete */, FILE_FLAG_BACKUP_SEMANTICS | 0x0800_0000 /* sequential */)?;
         let fin = self.checked(&root, &f)?;
         let info = file_info(&f).map_err(|e| miss_of(&e))?;
         if info.attributes & DIRECTORY != 0 {
-            return Ok(Found::Dir(Folder { path: fin, at_root: req.parts.is_empty() }));
+            return Ok(Found::Dir(Folder { path: fin, at_root: req.parts.is_empty(), dir: f }));
         }
         Ok(Found::File(Opened { file: f, size: info.size, modified: info.modified }))
     }
@@ -554,19 +662,16 @@ impl Root {
                 return Err(WriteError::TooBig);
             }
         let root = self.final_path().map_err(WriteError::Miss)?;
-        let parent_path = Self::target(&root, folder);
-        let parent = create(&parent_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE | 0x1 | 0x2 | 0x4 /* list, add file, add subdir */, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS).map_err(|e| WriteError::Miss(miss_of(&e)))?;
+        let parent = self.walk(&root, folder, FILE_READ_ATTRIBUTES | SYNCHRONIZE | 0x1 | 0x2 | 0x4 /* list, add file, add subdir */, SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS).map_err(WriteError::Miss)?;
         let parent_fin = self.checked(&root, &parent).map_err(WriteError::Miss)?;
         if file_info(&parent).map_err(|e| WriteError::Miss(miss_of(&e)))?.attributes & DIRECTORY == 0 {
             return Err(WriteError::Miss(Miss::NotFound));
         }
-        let mut target = parent_fin.clone();
-        target.push(b'\\' as u16);
-        target.extend(name.encode_utf16());
-        if attributes(&target).is_some() {
+        // Anything at the name, looked at as itself through the held folder.
+        if nt_rel(&parent, name, FILE_READ_ATTRIBUTES, SHARE_ALL, FILE_OPEN_DISPOSITION, 0).is_ok() {
             return Err(WriteError::Exists);
         }
-        let free = free_space(&parent_fin).ok_or(WriteError::Miss(Miss::Io("the free space could not be read".into())))?;
+        let free = free_space_of(&parent).ok_or(WriteError::Miss(Miss::Io("the free space could not be read".into())))?;
         if free < limits.min_free || free - limits.min_free < size.unwrap_or(0) {
             return Err(WriteError::DiskFull);
         }
@@ -578,9 +683,6 @@ impl Root {
         if temp_name.encode_utf16().count() > 255 {
             return Err(WriteError::Miss(Miss::Io("the name is too long for a temporary file beside it".into())));
         }
-        let mut temp = parent_fin.clone();
-        temp.push(b'\\' as u16);
-        temp.extend(temp_name.encode_utf16());
         // On a local NTFS or ReFS volume the system deletes the temp when its handle closes,
         // however the app ends (delete on close, cleared on success); elsewhere (FAT, exFAT,
         // shares) clearing it may not be offered, so the app deletes it by handle itself.
@@ -591,22 +693,58 @@ impl Root {
         // only, which lets only the first one's writes in. One handle could not do both: while a
         // handle with delete access is open, NTFS lets no other stream of the file be opened, and
         // the Mark of the Web is one (SNA3), written between the two opens.
-        let file = create(&temp, 0x4000_0000 /* GENERIC_WRITE */ | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0x4 /* share delete */, CREATE_NEW, 0x80 /* normal */)
-            .map_err(|e| WriteError::Miss(miss_of(&e)))?;
+        // Made new inside the held folder, by its handle: on this PC's volumes never a path again;
+        // on a share the redirector sends the folder's path with the name, so it is proved below
+        // (`Upload::proved`) before a byte is written, as are the mark and the second handle.
+        let file = nt_rel(&parent, &temp_name, 0x4000_0000 /* GENERIC_WRITE */ | FILE_READ_ATTRIBUTES, 0x4 /* share delete */, FILE_CREATE_DISPOSITION, FILE_NON_DIRECTORY).map_err(WriteError::Miss)?;
         // SNA3: marked before a byte comes; a mark that failed takes the temp with it (the
         // Upload's Drop, below).
-        let marked = mark_from_elsewhere(&temp, &parent);
+        let marked = mark_from_elsewhere(&temp_name, &parent);
         let Some(del) = reopen(&file, 0x0001_0000 /* DELETE */ | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0x2 /* share write */, if on_close { FILE_FLAG_DELETE_ON_CLOSE } else { 0 }) else {
             let e = std::io::Error::last_os_error();
-            // No handle that can delete it: by its name, which only this handle holds open.
+            // No handle that can delete it: opened again as itself inside the held folder, by
+            // the name only this handle holds open, and deleted by that handle.
+            if let Ok(d) = nt_rel(&parent, &temp_name, 0x0001_0000 /* DELETE */ | FILE_READ_ATTRIBUTES, SHARE_ALL, FILE_OPEN_DISPOSITION, FILE_NON_DIRECTORY) {
+                let _ = delete_by_handle(&d);
+            }
             drop(file);
-            let _ = std::fs::remove_file(PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&temp)));
             return Err(WriteError::Miss(miss_of(&e)));
         };
         let up = Upload { file: Some(file), del: Some(del), parent: Some(parent), name: name.clone(), temp_name, on_close, written: 0, checked_at: 0, limits, parent_path: parent_fin };
         marked?;
+        // On a share every name above went to the server as a PATH (measured: with the held folder
+        // renamed away and a junction put at its name, the temp was made in the junction's
+        // target): before a byte is written the temp must be where it was asked for, and both
+        // handles the one file; else the upload is refused, and dropping it deletes what `del`
+        // holds through its own handle (a stray only `file` holds, with no right to delete,
+        // stays: review round 4).
+        up.proved()?;
         Ok(up)
     }
+}
+
+/// The upload's temp, held as `file` (its bytes) and `del` (its rename and delete): `file`'s final
+/// path is `folder\temp_name` (component by component, no case) and `del` is the same file; else
+/// "it changed while it was opened" (a name that went to the server as a path landed elsewhere).
+fn temp_proved(file: &File, del: &File, folder: &[u16], temp_name: &str) -> Result<(), WriteError> {
+    let mut want = folder.to_vec();
+    if want.last() != Some(&(b'\\' as u16)) {
+        want.push(b'\\' as u16);
+    }
+    want.extend(temp_name.encode_utf16());
+    for h in [file, del] {
+        let here = final_path(h).map_err(|e| WriteError::Miss(miss_of(&e)))?;
+        if !same_path(&here, &want) {
+            return Err(WriteError::Miss(Miss::Io("it changed while it was opened".into())));
+        }
+    }
+    same_file(file, del).map_err(WriteError::Miss)
+}
+
+/// A final path on a share (`\\?\UNC\...`).
+fn on_share(p: &[u16]) -> bool {
+    let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+    p.len() >= unc.len() && same_name(&p[..unc.len()], &unc)
 }
 
 /// `ReOpenFile`: the same file again with other access, never another file of its name.
@@ -619,6 +757,319 @@ fn reopen(f: &File, access: u32, share: u32, flags: u32) -> Option<File> {
         return None;
     }
     Some(unsafe { File::from_raw_handle(h as _) })
+}
+
+/// How many links one request may pass through (`Root::walk`; Windows itself gives up at 63).
+const MAX_LINKS: usize = 32;
+const REPARSE_POINT: u32 = 0x400;
+/// A reparse tag that names another place (junction, symbolic link, mount point).
+const NAME_SURROGATE: u32 = 0x2000_0000;
+/// IO_REPARSE_TAG_MOUNT_POINT: a junction or a volume's mount point.
+const MOUNT_POINT: u32 = 0xA000_0003;
+
+/// The two handles name the same file (volume serial and file id), where both can say;
+/// "it changed while it was opened" otherwise.
+fn same_file(a: &File, b: &File) -> Result<(), Miss> {
+    let known = |i: crate::helper::FileIdent| crate::helper::same_id(i, i);
+    match (handle_id(a).filter(|&i| known(i)), handle_id(b).filter(|&i| known(i))) {
+        (Some(x), Some(y)) if !crate::helper::same_id(x, y) => Err(Miss::Io("it changed while it was opened".into())),
+        _ => Ok(()),
+    }
+}
+
+thread_local! {
+    /// A test's hook, run in `Root::walk` between the judgement of the last step and its second
+    /// open (a name swapped right there). Never set outside the tests; not behind `cfg(test)` so
+    /// the shipped code is the code tested.
+    pub(crate) static TEST_BEFORE_SECOND_OPEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+/// NtCreateFile's FILE_OPEN (never made) and FILE_CREATE (made new, nothing replaced).
+const FILE_OPEN_DISPOSITION: u32 = 1;
+const FILE_CREATE_DISPOSITION: u32 = 2;
+const FILE_NON_DIRECTORY: u32 = 0x40;
+
+/// One name opened (FILE_OPEN) or made (FILE_CREATE) inside the folder `dir` holds, by that handle
+/// (`NtCreateFile` with RootDirectory: never a path from the drive again), as itself
+/// (FILE_OPEN_REPARSE_POINT: a link of that name is opened, never followed), for backup intent as
+/// `FILE_FLAG_BACKUP_SEMANTICS` asks (a folder opens too), with `options` added. The name is one
+/// the validator passed (or that name with a `:stream`); it never holds a separator. An 8.3 alias
+/// opens its entry, as a path did. ON A SHARE the redirector sends the folder's PATH with the name
+/// (measured, review round 4): a held folder renamed on the server and a junction put at its name
+/// sends the open into the junction's target. The walk opens every step as itself there (a link
+/// met is refused, never followed); an upload proves where its temp landed (`temp_proved`).
+fn nt_rel(dir: &File, name: &str, access: u32, share: u32, disposition: u32, options: u32) -> Result<File, Miss> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    if units.is_empty() || units.len() > 512 || units.iter().any(|&c| c == b'\\' as u16 || c == b'/' as u16) {
+        return Err(Miss::NotFound);
+    }
+    nt_call(dir, &units, access, share, disposition, options | windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_REPARSE_POINT)
+}
+
+/// The object `f` holds opened again THROUGH ITS HANDLE (`NtCreateFile` with RootDirectory = `f`
+/// and an empty name: no name is looked up, so a name swapped for a link meanwhile is never what
+/// is opened; measured on this PC's volumes), WITHOUT the reparse flag (a filter that keeps the
+/// object hands it over the ordinary way), with `options` (FILE_DIRECTORY_FILE for a folder).
+/// Over SMB the redirector sends the NAME again (measured): `Root::walk` never calls this there.
+fn nt_reopen(f: &File, access: u32, share: u32, options: u32) -> Result<File, Miss> {
+    nt_call(f, &[], access, share, FILE_OPEN_DISPOSITION, options)
+}
+
+/// The one `NtCreateFile` behind `nt_rel` and `nt_reopen`: `units` relative to `dir`, with exactly
+/// `options` plus synchronous I/O and backup intent.
+fn nt_call(dir: &File, units: &[u16], access: u32, share: u32, disposition: u32, options: u32) -> Result<File, Miss> {
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN_FOR_BACKUP_INTENT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile};
+    use windows_sys::Win32::Foundation::{OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let bytes = (units.len() * 2) as u16;
+    let us = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: if units.is_empty() { std::ptr::null_mut() } else { units.as_ptr() as *mut u16 } };
+    let oa = OBJECT_ATTRIBUTES { Length: size_of::<OBJECT_ATTRIBUTES>() as u32, RootDirectory: dir.as_raw_handle() as _, ObjectName: &us, Attributes: OBJ_CASE_INSENSITIVE, SecurityDescriptor: std::ptr::null(), SecurityQualityOfService: std::ptr::null() };
+    // SAFETY: plain data, filled by the call.
+    let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let mut h: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    let opts = options | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT;
+    // SAFETY: the name and attributes live across the call; the handle goes to the File below.
+    let status = unsafe { NtCreateFile(&mut h, access | SYNCHRONIZE, &oa, &mut io, std::ptr::null(), 0x80 /* normal */, share, disposition, opts, std::ptr::null(), 0) };
+    if status < 0 {
+        // SAFETY: a plain conversion of a status code.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(miss_of(&std::io::Error::from_raw_os_error(code as i32)));
+    }
+    // SAFETY: a handle NtCreateFile just made, owned from here by the File.
+    Ok(unsafe { File::from_raw_handle(h as _) })
+}
+
+thread_local! {
+    /// A test's stand-in for a volume that answers no attribute-and-tag query (FAT, exFAT: error
+    /// 87). Never set outside the tests; not behind `cfg(test)` so the shipped code is the code
+    /// tested.
+    pub(crate) static TEST_NO_TAG_QUERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// An open item's attributes and reparse tag (one `FileAttributeTagInfo` query). FAT and exFAT
+/// answer that query with error 87 (some servers with 1 or 50): there the attributes come from
+/// `FileBasicInfo` and the tag is 0 (such a volume holds no reparse point).
+fn attr_tag(f: &File) -> std::io::Result<(u32, u32)> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FileAttributeTagInfo, FileBasicInfo, GetFileInformationByHandleEx};
+    let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    // SAFETY: plain data, filled by the call.
+    let mut t: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    // The seam is read first, the call's own error right after the call (nothing in between).
+    let e = if TEST_NO_TAG_QUERY.with(|c| c.get()) {
+        std::io::Error::from_raw_os_error(87)
+    } else {
+        // SAFETY: our open handle and a buffer of the size given.
+        if unsafe { GetFileInformationByHandleEx(h, FileAttributeTagInfo, (&mut t as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) } != 0 {
+            return Ok((t.FileAttributes, if t.FileAttributes & REPARSE_POINT != 0 { t.ReparseTag } else { 0 }));
+        }
+        std::io::Error::last_os_error()
+    };
+    if !matches!(e.raw_os_error(), Some(87 | 1 | 50)) {
+        return Err(e);
+    }
+    // SAFETY: plain data, filled by the call.
+    let mut b: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: our open handle and a buffer of the size given.
+    if unsafe { GetFileInformationByHandleEx(h, FileBasicInfo, (&mut b as *mut FILE_BASIC_INFO).cast(), size_of::<FILE_BASIC_INFO>() as u32) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // No tag known: a reparse bit here (a volume that should hold none) counts as a link of an
+    // unknown kind, never walked.
+    Ok((b.FileAttributes, if b.FileAttributes & REPARSE_POINT != 0 { NAME_SURROGATE } else { 0 }))
+}
+
+/// Where a link points (`link_target`, `parse_reparse`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A drive or share path as a final path spells it (`\\?\C:\x`, `\\?\UNC\host\share\x`).
+    Path(Vec<u16>),
+    /// The root of a volume by its GUID (`\\?\Volume{...}\`): a mount point.
+    Volume(Vec<u16>),
+}
+
+/// Where the link held open as itself (`f`) points (`parse_reparse`); `here` is the folder the
+/// link is in. None for a link of another kind or a target that cannot be read: never walked.
+fn link_target(f: &File, here: &[u16]) -> Option<Target> {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut got = 0u32;
+    // SAFETY: our open handle, no input, an output buffer of the length given.
+    let ok = unsafe { DeviceIoControl(f.as_raw_handle() as _, FSCTL_GET_REPARSE_POINT, std::ptr::null(), 0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut got, std::ptr::null_mut()) } != 0;
+    if !ok {
+        return None;
+    }
+    buf.truncate((got as usize).min(buf.len()));
+    parse_reparse(&buf, here)
+}
+
+/// A REPARSE_DATA_BUFFER (tag, data length, reserved, the substitute name's offset and length,
+/// the print name's, a symbolic link's flags, then the names) read as a target
+/// (`resolve_target`): a junction or mount point, or a symbolic link (absolute, or relative to
+/// `here`). None for any other tag or a buffer that does not hold what it says. Pure.
+pub fn parse_reparse(buf: &[u8], here: &[u16]) -> Option<Target> {
+    let u16_at = |o: usize| buf.get(o..o + 2).map(|x| u16::from_le_bytes([x[0], x[1]]));
+    let u32_at = |o: usize| buf.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    let (names, relative) = match u32_at(0)? {
+        0xA000_0003 => (16, false),                // a junction or mount point
+        0xA000_000C => (20, u32_at(16)? & 1 != 0), // a symbolic link (SYMLINK_FLAG_RELATIVE)
+        _ => return None,
+    };
+    let (off, len) = (usize::from(u16_at(8)?), usize::from(u16_at(10)?));
+    let raw = buf.get(names..)?.get(off..off.checked_add(len)?)?;
+    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    resolve_target(&units, relative, here)
+}
+
+/// The local block devices a mounted volume may be (the shared guard's own list, by the start of
+/// the device name `QueryDosDeviceW` gives): hard disk volumes, CD and DVD drives, floppies,
+/// VeraCrypt volumes, ImDisk disks. Anything else (a network redirector, a user-mode file system,
+/// an unknown device) is not this PC's own disk.
+const LOCAL_DEVICES: &[&str] = &[r"\Device\Harddisk", r"\Device\CdRom", r"\Device\Floppy", r"\Device\VeraCryptVolume", r"\Device\ImDisk"];
+
+/// A device name (`\Device\HarddiskVolume3`) that is one of this PC's own disks. Pure.
+pub fn local_device(dev: &[u16]) -> bool {
+    let d = String::from_utf16_lossy(dev);
+    LOCAL_DEVICES.iter().any(|p| d.len() >= p.len() && d[..p.len()].eq_ignore_ascii_case(p))
+}
+
+/// The device behind a DOS device name (`C:`, `Volume{...}`), as `QueryDosDeviceW` gives it.
+fn dos_device(name: &str) -> Option<Vec<u16>> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut buf = vec![0u16; 4096];
+    // SAFETY: a NUL-terminated name and a buffer of the length given.
+    let n = unsafe { QueryDosDeviceW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(n);
+    buf.truncate(end);
+    Some(buf)
+}
+
+/// A volume mounted at a folder inside the root (`v`: `\\?\Volume{...}\`): one of this PC's own
+/// disks, opened at its root (a volume, never a share), and named by Windows through a folder
+/// inside the root (its final path; a volume with a drive letter is named by the letter, so it is
+/// not served this way, as before). Its root's handle and final path; else `Outside`.
+fn mounted_inside(root: &[u16], v: &[u16]) -> Result<(File, Vec<u16>), Miss> {
+    let s = String::from_utf16_lossy(v);
+    let name = s.strip_prefix(r"\\?\").map(|r| r.trim_end_matches('\\')).ok_or(Miss::Outside)?;
+    if !dos_device(name).is_some_and(|d| local_device(&d)) {
+        return Err(Miss::Outside);
+    }
+    let vh = create(v, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS).map_err(|_| Miss::Outside)?;
+    let fin = final_path(&vh).map_err(|_| Miss::Outside)?;
+    if !inside(root, &fin) {
+        return Err(Miss::Outside);
+    }
+    Ok((vh, fin))
+}
+
+/// A link's target outside the root, answered without following anything: on one of this PC's
+/// own disks (`\\?\X:\...`, its drive a local device) each step is looked at as itself from the
+/// drive's root, and a step that is not there is `NotFound` (a dangling link, as before); anything
+/// else (it is there, a link on the way, another computer, an answer that is no "not there") is
+/// `Outside`. A target that is there, reached with no link on the way, and whose real final path
+/// lies inside the root (an 8.3 spelling of a folder in it, review round 3) is the names below the
+/// root to walk on (`Ok`). Called only for a root on this PC: a server's link is never looked for
+/// here.
+fn outside_or_inside(root: &[u16], t: &[u16]) -> Result<Vec<String>, Miss> {
+    let s = String::from_utf16_lossy(t);
+    let Some(rest) = s.strip_prefix(r"\\?\") else { return Err(Miss::Outside) };
+    let b = rest.as_bytes();
+    if !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && dos_device(&rest[..2]).is_some_and(|d| local_device(&d))) {
+        return Err(Miss::Outside);
+    }
+    let drive: Vec<u16> = format!(r"\\?\{}\", &rest[..2]).encode_utf16().collect();
+    let Ok(mut cur) = create(&drive, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS) else { return Err(Miss::Outside) };
+    for name in rest[2..].split('\\').filter(|n| !n.is_empty()) {
+        match nt_rel(&cur, name, FILE_READ_ATTRIBUTES, SHARE_ALL, FILE_OPEN_DISPOSITION, 0) {
+            Err(Miss::NotFound) => return Err(Miss::NotFound),
+            Err(_) => return Err(Miss::Outside),
+            Ok(f) => match attr_tag(&f) {
+                Ok((a, tag)) if !(a & REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0) => cur = f,
+                _ => return Err(Miss::Outside),
+            },
+        }
+    }
+    // There, and no link on the way: where it really is.
+    match final_path(&cur) {
+        Ok(fin) if inside(root, &fin) => under(root, &fin),
+        _ => Err(Miss::Outside),
+    }
+}
+
+/// A link's substitute name as a final path spells it, its `.` and `..` steps taken out: an
+/// absolute one (`\??\C:\x`, `\??\UNC\host\share\x`) with `\\?\` for `\??\`, a volume's root by
+/// its GUID (`\??\Volume{...}\`, a mount point) as `Target::Volume`; a relative symbolic link's
+/// joined to `here` (the folder it is in). None for anything else (a name relative to a drive's
+/// root or current folder, `/` in it, an empty step, `..` past the drive or share, a folder below
+/// a volume's GUID, another object namespace): never walked. Pure.
+pub fn resolve_target(raw: &[u16], relative: bool, here: &[u16]) -> Option<Target> {
+    let s = String::from_utf16(raw).ok()?;
+    if s.contains('/') {
+        return None;
+    }
+    let full = if relative {
+        if s.is_empty() || s.starts_with('\\') || s.as_bytes().get(1) == Some(&b':') {
+            return None;
+        }
+        format!("{}\\{s}", String::from_utf16(here).ok()?.trim_end_matches('\\'))
+    } else {
+        format!(r"\\?\{}", s.strip_prefix(r"\??\")?)
+    };
+    let rest = full.strip_prefix(r"\\?\")?.trim_end_matches('\\');
+    let mut out: Vec<&str> = Vec::new();
+    for (i, c) in rest.split('\\').enumerate() {
+        match c {
+            "" => return None,
+            "." if i > 0 => {}
+            ".." if i > 0 => {
+                // The drive (`C:`) or the share (`UNC\host\share`) is never left.
+                let keep = if out.first().is_some_and(|f| f.eq_ignore_ascii_case("UNC")) { 3 } else { 1 };
+                if out.len() <= keep {
+                    return None;
+                }
+                out.pop();
+            }
+            _ => out.push(c),
+        }
+    }
+    let first = out.first()?;
+    let lettered = first.len() == 2 && first.as_bytes()[0].is_ascii_alphabetic() && first.as_bytes()[1] == b':';
+    let unc = first.eq_ignore_ascii_case("UNC") && out.len() >= 3;
+    let fb = first.as_bytes();
+    let volume = !relative
+        && out.len() == 1
+        && fb.len() == 44
+        && fb[..7].eq_ignore_ascii_case(b"Volume{")
+        && fb[43] == b'}'
+        && fb[7..43].iter().all(|&c| c == b'-' || c.is_ascii_hexdigit());
+    if volume {
+        return Some(Target::Volume(format!(r"\\?\{first}\").encode_utf16().collect()));
+    }
+    if !lettered && !unc {
+        return None;
+    }
+    Some(Target::Path(format!(r"\\?\{}", out.join("\\")).encode_utf16().collect()))
+}
+
+/// The names of `target` below `root` (both final paths), each one the validator passes; a target
+/// that is not inside the root (another folder, drive or computer) is `Outside`, the root itself
+/// no names.
+fn under(root: &[u16], target: &[u16]) -> Result<Vec<String>, Miss> {
+    if !inside(root, target) {
+        return Err(Miss::Outside);
+    }
+    let skip = components(root).len();
+    components(target)[skip..]
+        .iter()
+        .map(|c| match String::from_utf16(c) {
+            Ok(n) if validate(&n).is_ok_and(|r| r.parts.len() == 1 && !r.dir) => Ok(n),
+            _ => Err(Miss::NotFound),
+        })
+        .collect()
 }
 
 /// What an uploader is told when the name is one Explorer acts on (SNA3).
@@ -642,11 +1093,12 @@ const ZONE_MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 /// Protected View and Windows' "open file" warning treat it as they treat a download. A volume
 /// without named streams (FAT, exFAT) cannot hold the mark: there the file is taken unmarked, as a
 /// browser's download is. Anywhere else a mark that cannot be written refuses the upload.
-fn mark_from_elsewhere(temp: &[u16], parent: &File) -> Result<(), WriteError> {
+fn mark_from_elsewhere(temp_name: &str, parent: &File) -> Result<(), WriteError> {
     use std::io::Write;
-    let mut ads = temp.to_vec();
-    ads.extend(":Zone.Identifier".encode_utf16());
-    let written = create(&ads, 0x4000_0000 /* GENERIC_WRITE */, 0, CREATE_NEW, 0x80 /* normal */).and_then(|mut f| f.write_all(ZONE_MARK));
+    // The stream, made new inside the held folder by its handle.
+    let written = nt_rel(parent, &format!("{temp_name}:Zone.Identifier"), 0x4000_0000 /* GENERIC_WRITE */, 0, FILE_CREATE_DISPOSITION, FILE_NON_DIRECTORY)
+        .map_err(|m| std::io::Error::other(m.words()))
+        .and_then(|mut f| f.write_all(ZONE_MARK));
     match written {
         Ok(()) => Ok(()),
         Err(_) if !named_streams(parent) => Ok(()),
@@ -682,6 +1134,8 @@ pub struct Folder {
     /// Its final path.
     pub path: Vec<u16>,
     pub at_root: bool,
+    /// The folder as the walk opened it: `list` reads it through this handle, never by path.
+    dir: File,
 }
 
 /// One entry of a listing.
@@ -695,50 +1149,57 @@ pub struct Entry {
 
 /// A folder's entries: no hidden or system ones, none the validator would refuse (they could not
 /// be fetched), at most `MAX_LISTING` (the second value counts the rest). Folders first, then by
-/// name (ordinal, ignoring case, then exact: a total order).
+/// name (ordinal, ignoring case, then exact: a total order). Read through the folder's own handle
+/// (`FileFullDirectoryInfo`, from the start), never by its path again.
 pub fn list(folder: &Folder) -> Result<(Vec<Entry>, usize), Miss> {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW};
-    let mut pattern = folder.path.clone();
-    pattern.extend("\\*".encode_utf16());
-    let w = wide_of(&pattern);
-    // SAFETY: zeroed is a valid WIN32_FIND_DATAW; the handle is closed below.
-    let mut d: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
-    let h = unsafe { FindFirstFileExW(w.as_ptr(), FindExInfoBasic, (&mut d as *mut WIN32_FIND_DATAW).cast(), FindExSearchNameMatch, std::ptr::null(), FIND_FIRST_EX_LARGE_FETCH) };
-    if h == INVALID_HANDLE_VALUE {
-        let e = std::io::Error::last_os_error();
-        return if e.raw_os_error() == Some(2) { Ok((Vec::new(), 0)) } else { Err(miss_of(&e)) };
-    }
+    use windows_sys::Win32::Storage::FileSystem::{FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx};
+    let mut buf = vec![0u64; 8 * 1024]; // 64 KiB, 8-aligned as the entries are
     let mut out = Vec::new();
     let mut more = 0usize;
+    let mut class = FileFullDirectoryRestartInfo;
     loop {
-        let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
-        let units = &d.cFileName[..len];
-        // A name that is not Unicode (a lone surrogate) cannot be asked for in a URL or TFTP
-        // request: it is left out like the refused ones.
-        if let Ok(name) = String::from_utf16(units)
-            && name != "."
-            && name != ".."
-            && d.dwFileAttributes & HIDDEN_OR_SYSTEM == 0
-            && validate(&name).is_ok_and(|r| r.parts.len() == 1)
-        {
-            if out.len() < MAX_LISTING {
-                out.push(Entry {
-                    name,
-                    dir: d.dwFileAttributes & DIRECTORY != 0,
-                    size: ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64,
-                    modified: ((d.ftLastWriteTime.dwHighDateTime as u64) << 32) | d.ftLastWriteTime.dwLowDateTime as u64,
-                });
-            } else {
-                more += 1;
+        // SAFETY: our open handle and a buffer of the size given.
+        let ok = unsafe { GetFileInformationByHandleEx(folder.dir.as_raw_handle() as _, class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) } != 0;
+        if !ok {
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                // No more entries; none at all.
+                Some(18) => break,
+                Some(2) if class == FileFullDirectoryRestartInfo => break,
+                _ => return Err(miss_of(&e)),
             }
         }
-        // SAFETY: the find handle and the data struct from above.
-        if unsafe { FindNextFileW(h, &mut d) } == 0 {
-            break;
+        class = FileFullDirectoryInfo;
+        // SAFETY: the buffer's own bytes, as long as it is.
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) };
+        // FILE_FULL_DIR_INFO: next entry's offset, index, four times, end of file, allocation,
+        // attributes, the name's length in bytes, EA size, the name.
+        let u32_at = |o: usize| bytes.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+        let u64_at = |o: usize| bytes.get(o..o + 8).map(|x| u64::from_le_bytes([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]));
+        let mut at = 0usize;
+        while let (Some(next), Some(attrs), Some(nlen), Some(written), Some(size)) = (u32_at(at), u32_at(at + 56), u32_at(at + 60), u64_at(at + 24), u64_at(at + 40)) {
+            let Some(raw) = bytes.get(at + 68..at + 68 + nlen as usize) else { break };
+            let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            // A name that is not Unicode (a lone surrogate) cannot be asked for in a URL or TFTP
+            // request: it is left out like the refused ones.
+            if let Ok(name) = String::from_utf16(&units)
+                && name != "."
+                && name != ".."
+                && attrs & HIDDEN_OR_SYSTEM == 0
+                && validate(&name).is_ok_and(|r| r.parts.len() == 1)
+            {
+                if out.len() < MAX_LISTING {
+                    out.push(Entry { name, dir: attrs & DIRECTORY != 0, size, modified: written });
+                } else {
+                    more += 1;
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            at += next as usize;
         }
     }
-    unsafe { FindClose(h) };
     sort_entries(&mut out);
     Ok((out, more))
 }
@@ -785,6 +1246,30 @@ pub fn free_space(path: &[u16]) -> Option<u64> {
     let mut free = 0u64;
     // SAFETY: a NUL-terminated folder path and one out value.
     (unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0).then_some(free)
+}
+
+/// FILE_FS_FULL_SIZE_INFORMATION (the WDK's layout).
+#[repr(C)]
+struct FsFullSize {
+    total_units: i64,
+    caller_available_units: i64,
+    actual_available_units: i64,
+    sectors_per_unit: u32,
+    bytes_per_sector: u32,
+}
+
+/// Free bytes available to this user on the volume of the folder `dir` holds, asked through that
+/// handle (`NtQueryVolumeInformationFile`, FileFsFullSizeInformation: the caller's share, quotas
+/// counted, as `GetDiskFreeSpaceExW` gives it), never by a path (review round 3).
+pub fn free_space_of(dir: &File) -> Option<u64> {
+    use windows_sys::Wdk::Storage::FileSystem::{FileFsFullSizeInformation, NtQueryVolumeInformationFile};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    // SAFETY: plain data, filled by the call.
+    let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let mut s = FsFullSize { total_units: 0, caller_available_units: 0, actual_available_units: 0, sectors_per_unit: 0, bytes_per_sector: 0 };
+    // SAFETY: our open handle and a struct of the size given.
+    let status = unsafe { NtQueryVolumeInformationFile(dir.as_raw_handle() as _, &mut io, (&mut s as *mut FsFullSize).cast(), size_of::<FsFullSize>() as u32, FileFsFullSizeInformation) };
+    (status >= 0 && s.caller_available_units >= 0).then(|| (s.caller_available_units as u64).saturating_mul(u64::from(s.sectors_per_unit)).saturating_mul(u64::from(s.bytes_per_sector)))
 }
 
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
@@ -944,6 +1429,16 @@ impl Upload {
         &self.name
     }
 
+    /// On a share (review round 4): the temp is where it was asked for and both handles are the
+    /// one file (`temp_proved`); on this PC's volumes nothing went by name, nothing to prove.
+    fn proved(&self) -> Result<(), WriteError> {
+        match (self.file.as_ref(), self.del.as_ref()) {
+            (Some(f), Some(d)) if on_share(&self.parent_path) => temp_proved(f, d, &self.parent_path, &self.temp_name),
+            (Some(_), Some(_)) => Ok(()),
+            _ => Err(WriteError::Miss(Miss::Io("already closed".into()))),
+        }
+    }
+
     /// Append bytes: refused past the cap or when the disk gets too full (checked every 16 MiB).
     pub fn write(&mut self, b: &[u8]) -> Result<(), WriteError> {
         use std::io::Write;
@@ -952,7 +1447,7 @@ impl Upload {
         }
         if self.written + b.len() as u64 >= self.checked_at + FREE_CHECK_EVERY {
             self.checked_at = self.written;
-            match free_space(&self.parent_path) {
+            match self.parent.as_ref().and_then(free_space_of) {
                 Some(f) if f >= self.limits.min_free => {}
                 Some(_) => return Err(WriteError::DiskFull),
                 None => return Err(WriteError::Miss(Miss::Io("the free space could not be read".into()))),
@@ -967,7 +1462,7 @@ impl Upload {
     /// Done: flush, rename to the name (never over an existing file), keep it. The folder must
     /// still be where it was checked (its final path is read again now).
     pub fn finish(mut self) -> Result<u64, WriteError> {
-        let (Some(f), Some(del), Some(parent)) = (self.file.as_ref(), self.del.as_ref(), self.parent.as_ref()) else { return Err(WriteError::Miss(Miss::Io("already closed".into()))) };
+        let (Some(f), Some(parent)) = (self.file.as_ref(), self.parent.as_ref()) else { return Err(WriteError::Miss(Miss::Io("already closed".into()))) };
         if let Err(e) = f.sync_all() {
             return Err(WriteError::Miss(miss_of(&e)));
         }
@@ -976,15 +1471,33 @@ impl Upload {
             Ok(_) => return Err(WriteError::Miss(Miss::Io("the folder moved while the file was written".into()))),
             Err(e) => return Err(WriteError::Miss(miss_of(&e))),
         }
-        let mut target = self.parent_path.clone();
-        if target.last() != Some(&(b'\\' as u16)) {
-            target.push(b'\\' as u16);
-        }
-        target.extend(self.name.encode_utf16());
-        if let Err(e) = rename_to(del, &target) {
-            return Err(match e.raw_os_error() {
-                Some(183 | 80) => WriteError::Exists, // ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS
-                _ => WriteError::Miss(miss_of(&e)),
+        // On a share: the file about to be renamed is still the one written, where it was asked
+        // for (review round 4).
+        self.proved()?;
+        let Some(del) = self.del.as_ref() else { return Err(WriteError::Miss(Miss::Io("already closed".into()))) };
+        // Renamed by handle into the held folder (the shared guard's `rename_into`, never over
+        // anything). A share keeps the full path: Windows' SMB protocol wants no root handle for
+        // a rename (MS-FSCC), and the folder's final path was proved just above.
+        if on_share(&self.parent_path) {
+            let mut target = self.parent_path.clone();
+            if target.last() != Some(&(b'\\' as u16)) {
+                target.push(b'\\' as u16);
+            }
+            target.extend(self.name.encode_utf16());
+            if let Err(e) = rename_to(del, &target) {
+                return Err(match e.raw_os_error() {
+                    Some(183 | 80) => WriteError::Exists, // ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS
+                    _ => WriteError::Miss(miss_of(&e)),
+                });
+            }
+        } else if let Err(e) = crate::cli_guard::rename_into(del, parent, std::ffi::OsStr::new(&self.name), false) {
+            use crate::cli_guard::AtError;
+            return Err(match e {
+                AtError::Exists => WriteError::Exists,
+                AtError::Busy => WriteError::Miss(Miss::Busy),
+                AtError::Missing | AtError::Name => WriteError::Miss(Miss::NotFound),
+                AtError::Io(e) => WriteError::Miss(miss_of(&e)),
+                other => WriteError::Miss(Miss::Io(other.word().into())),
             });
         }
         // Renamed: now the file must survive its handle.
