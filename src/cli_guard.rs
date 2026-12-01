@@ -68,9 +68,12 @@
 //! - FAT and exFAT (a stick, a card), measured on a FAT32 stick: every operation here works
 //!   there. Where the volume does not answer the attribute-and-tag query (error 87) the
 //!   attributes come from the basic query with tag 0 (a reparse bit there all the same is a link
-//!   of no known kind, `TAG_UNTOLD`: refused, never a plain file); a drive's root has index 0 and
+//!   of no known kind, `TAG_UNTOLD`: refused, never a plain file; `attributes_of` asks the same of
+//!   any handle an app holds); a drive's root has index 0 and
 //!   is known by its volume's serial; the POSIX rename and delete are missing, so the classic ones
-//!   run (a replace waits while a reader holds the old file). The audit of every call is in
+//!   run (a replace waits while a reader holds the old file). A server may let a replacing rename
+//!   take a read-only file (a QNAP over SMB, measured): `write_output` refuses that itself, as NTFS
+//!   does. The audit of every call is in
 //!   VibeSpace's DECISIONS ("FAT and exFAT"). There is LESS protection than on NTFS, and a caller
 //!   must know what is left:
 //!   - no permissions: any program of any account can rewrite or delete the app's own files on
@@ -1532,10 +1535,11 @@ fn rename_handle_as(file: windows_sys::Win32::Foundation::HANDLE, held: windows_
     // name collision (both measured); read as NTFS's answer, the one every caller handles (a
     // replace that was asked for is never "something is there").
     let plain_replace = || attempt(FileRenameInformation, 1).map_err(|e| if matches!(e.raw_os_error(), Some(183 | 80)) { std::io::Error::from_raw_os_error(5) } else { e });
+    let posix = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS;
     let r = if replace {
         // Strict: the plain replace only where the file system has no extended class (it answers
         // one of these).
-        attempt(FileRenameInformationEx, FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS).or_else(|e| if !strict || matches!(e.raw_os_error(), Some(1 | 50 | 87 | 124)) { plain_replace() } else { Err(e) })
+        attempt(FileRenameInformationEx, posix).or_else(|e| if !strict || matches!(e.raw_os_error(), Some(1 | 50 | 87 | 124)) { plain_replace() } else { Err(e) })
     } else {
         attempt(FileRenameInformation, 0)
     };
@@ -1608,7 +1612,9 @@ pub fn write_output(path: &Checked, body: &[u8], overwrite: bool, protected: &Pr
 /// the folder still held: whatever a path above it is re-pointed to meanwhile, nothing lands
 /// outside the folder that was judged, and a run that writes late (a detached one, hours on) never
 /// writes into a folder that became protected. Without `overwrite` the move never replaces anything
-/// (a file that appeared since the check is kept: `Exists`). No folder is made; the temporary file
+/// (a file that appeared since the check is kept: `Exists`); with it a READ-ONLY file there is
+/// never replaced, on any volume: `Io` with access denied (5), NTFS's own answer, also on a share
+/// whose server would let the rename take it. No folder is made; the temporary file
 /// is deleted on every failure and on an abort.
 pub fn write_output_with(path: &Checked, overwrite: bool, protected: &Protected, fill: &mut dyn FnMut(&mut std::fs::File) -> std::io::Result<()>) -> Result<(), WriteError> {
     let p = path.as_path();
@@ -1620,6 +1626,12 @@ pub fn write_output_with(path: &Checked, overwrite: bool, protected: &Protected,
     tmp.file.sync_all().map_err(WriteError::Io)?;
     if let Some(r) = protected.refuses_held(&held) {
         return Err(WriteError::Refused(r));
+    }
+    // A read-only file at the name, looked at as itself: refused with NTFS's own answer (access
+    // denied), also where the volume would let the rename take it (a QNAP share over SMB,
+    // measured). Any other answer of the look leaves the rename to answer, as before.
+    if overwrite && matches!(look_name(held.0, &name), Ok(AtName::Here(a)) if a & 1 != 0) {
+        return Err(WriteError::Io(std::io::Error::from_raw_os_error(5)));
     }
     rename_in(&tmp.file, &held, &name, overwrite).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { WriteError::Exists } else { WriteError::Io(e) })?;
     tmp.kept = true;
@@ -4276,6 +4288,18 @@ fn same_object(h: &Handle, access: u32) -> Option<Handle> {
     // `Handle` below.
     let status = unsafe { NtCreateFile(&mut out, access, &oa, &mut io, std::ptr::null(), 0, SHARE_ALL, FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, std::ptr::null(), 0) };
     (status >= 0).then(|| Handle(out))
+}
+
+/// The attributes and reparse tag of the open item `item`, asked through its own handle (which
+/// needs read-attributes access) and nothing else: FileAttributeTagInfo, or where the volume
+/// does not answer that query (errors 1, 50, 87: FAT32, exFAT, some servers) the basic
+/// attributes with tag 0, or with the tag `0x2000_0000` (a name surrogate of no known kind: judge
+/// it a link) when they carry the reparse bit. None for any other failure (its error is the
+/// thread's last). The handle stays the caller's. A test build stands in for a volume without
+/// the tag query on NTFS while the thread-local `NO_TAG_QUERY` is set (it answers as error 87).
+pub fn attributes_of(item: &impl std::os::windows::io::AsRawHandle) -> Option<(u32, u32)> {
+    // Borrowed: never closed here.
+    std::mem::ManuallyDrop::new(Handle(item.as_raw_handle() as _)).attributes()
 }
 
 /// What an open handle says of itself (attributes, reparse tag, file id, size, last write, and
