@@ -24,6 +24,10 @@ use std::fs::File;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 
+// Where a link points and whether a drive is one of this PC's own disks: the shared guard's
+// reviewed readers (its `local_root` takes only a drive letter or a volume's GUID name).
+use crate::cli_guard::{LinkTarget as Target, link_target, local_root};
+
 /// Per file, at most 4 GiB.
 pub const MAX_FILE: u64 = 4 * 1024 * 1024 * 1024;
 /// A write never leaves less than 1 GiB free.
@@ -878,76 +882,6 @@ fn attr_tag(f: &File) -> std::io::Result<(u32, u32)> {
     Ok((b.FileAttributes, if b.FileAttributes & REPARSE_POINT != 0 { NAME_SURROGATE } else { 0 }))
 }
 
-/// Where a link points (`link_target`, `parse_reparse`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Target {
-    /// A drive or share path as a final path spells it (`\\?\C:\x`, `\\?\UNC\host\share\x`).
-    Path(Vec<u16>),
-    /// The root of a volume by its GUID (`\\?\Volume{...}\`): a mount point.
-    Volume(Vec<u16>),
-}
-
-/// Where the link held open as itself (`f`) points (`parse_reparse`); `here` is the folder the
-/// link is in. None for a link of another kind or a target that cannot be read: never walked.
-fn link_target(f: &File, here: &[u16]) -> Option<Target> {
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut got = 0u32;
-    // SAFETY: our open handle, no input, an output buffer of the length given.
-    let ok = unsafe { DeviceIoControl(f.as_raw_handle() as _, FSCTL_GET_REPARSE_POINT, std::ptr::null(), 0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut got, std::ptr::null_mut()) } != 0;
-    if !ok {
-        return None;
-    }
-    buf.truncate((got as usize).min(buf.len()));
-    parse_reparse(&buf, here)
-}
-
-/// A REPARSE_DATA_BUFFER (tag, data length, reserved, the substitute name's offset and length,
-/// the print name's, a symbolic link's flags, then the names) read as a target
-/// (`resolve_target`): a junction or mount point, or a symbolic link (absolute, or relative to
-/// `here`). None for any other tag or a buffer that does not hold what it says. Pure.
-pub fn parse_reparse(buf: &[u8], here: &[u16]) -> Option<Target> {
-    let u16_at = |o: usize| buf.get(o..o + 2).map(|x| u16::from_le_bytes([x[0], x[1]]));
-    let u32_at = |o: usize| buf.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
-    let (names, relative) = match u32_at(0)? {
-        0xA000_0003 => (16, false),                // a junction or mount point
-        0xA000_000C => (20, u32_at(16)? & 1 != 0), // a symbolic link (SYMLINK_FLAG_RELATIVE)
-        _ => return None,
-    };
-    let (off, len) = (usize::from(u16_at(8)?), usize::from(u16_at(10)?));
-    let raw = buf.get(names..)?.get(off..off.checked_add(len)?)?;
-    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-    resolve_target(&units, relative, here)
-}
-
-/// The local block devices a mounted volume may be (the shared guard's own list, by the start of
-/// the device name `QueryDosDeviceW` gives): hard disk volumes, CD and DVD drives, floppies,
-/// VeraCrypt volumes, ImDisk disks. Anything else (a network redirector, a user-mode file system,
-/// an unknown device) is not this PC's own disk.
-const LOCAL_DEVICES: &[&str] = &[r"\Device\Harddisk", r"\Device\CdRom", r"\Device\Floppy", r"\Device\VeraCryptVolume", r"\Device\ImDisk"];
-
-/// A device name (`\Device\HarddiskVolume3`) that is one of this PC's own disks. Pure.
-pub fn local_device(dev: &[u16]) -> bool {
-    let d = String::from_utf16_lossy(dev);
-    LOCAL_DEVICES.iter().any(|p| d.len() >= p.len() && d[..p.len()].eq_ignore_ascii_case(p))
-}
-
-/// The device behind a DOS device name (`C:`, `Volume{...}`), as `QueryDosDeviceW` gives it.
-fn dos_device(name: &str) -> Option<Vec<u16>> {
-    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
-    let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    let mut buf = vec![0u16; 4096];
-    // SAFETY: a NUL-terminated name and a buffer of the length given.
-    let n = unsafe { QueryDosDeviceW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(n);
-    buf.truncate(end);
-    Some(buf)
-}
-
 /// A volume mounted at a folder inside the root (`v`: `\\?\Volume{...}\`): one of this PC's own
 /// disks, opened at its root (a volume, never a share), and named by Windows through a folder
 /// inside the root (its final path; a volume with a drive letter is named by the letter, so it is
@@ -955,7 +889,7 @@ fn dos_device(name: &str) -> Option<Vec<u16>> {
 fn mounted_inside(root: &[u16], v: &[u16]) -> Result<(File, Vec<u16>), Miss> {
     let s = String::from_utf16_lossy(v);
     let name = s.strip_prefix(r"\\?\").map(|r| r.trim_end_matches('\\')).ok_or(Miss::Outside)?;
-    if !dos_device(name).is_some_and(|d| local_device(&d)) {
+    if !local_root(&name.encode_utf16().collect::<Vec<u16>>()) {
         return Err(Miss::Outside);
     }
     let vh = create(v, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS).map_err(|_| Miss::Outside)?;
@@ -978,7 +912,7 @@ fn outside_or_inside(root: &[u16], t: &[u16]) -> Result<Vec<String>, Miss> {
     let s = String::from_utf16_lossy(t);
     let Some(rest) = s.strip_prefix(r"\\?\") else { return Err(Miss::Outside) };
     let b = rest.as_bytes();
-    if !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && dos_device(&rest[..2]).is_some_and(|d| local_device(&d))) {
+    if !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && local_root(&rest[..2].encode_utf16().collect::<Vec<u16>>())) {
         return Err(Miss::Outside);
     }
     let drive: Vec<u16> = format!(r"\\?\{}\", &rest[..2]).encode_utf16().collect();
@@ -998,61 +932,6 @@ fn outside_or_inside(root: &[u16], t: &[u16]) -> Result<Vec<String>, Miss> {
         Ok(fin) if inside(root, &fin) => under(root, &fin),
         _ => Err(Miss::Outside),
     }
-}
-
-/// A link's substitute name as a final path spells it, its `.` and `..` steps taken out: an
-/// absolute one (`\??\C:\x`, `\??\UNC\host\share\x`) with `\\?\` for `\??\`, a volume's root by
-/// its GUID (`\??\Volume{...}\`, a mount point) as `Target::Volume`; a relative symbolic link's
-/// joined to `here` (the folder it is in). None for anything else (a name relative to a drive's
-/// root or current folder, `/` in it, an empty step, `..` past the drive or share, a folder below
-/// a volume's GUID, another object namespace): never walked. Pure.
-pub fn resolve_target(raw: &[u16], relative: bool, here: &[u16]) -> Option<Target> {
-    let s = String::from_utf16(raw).ok()?;
-    if s.contains('/') {
-        return None;
-    }
-    let full = if relative {
-        if s.is_empty() || s.starts_with('\\') || s.as_bytes().get(1) == Some(&b':') {
-            return None;
-        }
-        format!("{}\\{s}", String::from_utf16(here).ok()?.trim_end_matches('\\'))
-    } else {
-        format!(r"\\?\{}", s.strip_prefix(r"\??\")?)
-    };
-    let rest = full.strip_prefix(r"\\?\")?.trim_end_matches('\\');
-    let mut out: Vec<&str> = Vec::new();
-    for (i, c) in rest.split('\\').enumerate() {
-        match c {
-            "" => return None,
-            "." if i > 0 => {}
-            ".." if i > 0 => {
-                // The drive (`C:`) or the share (`UNC\host\share`) is never left.
-                let keep = if out.first().is_some_and(|f| f.eq_ignore_ascii_case("UNC")) { 3 } else { 1 };
-                if out.len() <= keep {
-                    return None;
-                }
-                out.pop();
-            }
-            _ => out.push(c),
-        }
-    }
-    let first = out.first()?;
-    let lettered = first.len() == 2 && first.as_bytes()[0].is_ascii_alphabetic() && first.as_bytes()[1] == b':';
-    let unc = first.eq_ignore_ascii_case("UNC") && out.len() >= 3;
-    let fb = first.as_bytes();
-    let volume = !relative
-        && out.len() == 1
-        && fb.len() == 44
-        && fb[..7].eq_ignore_ascii_case(b"Volume{")
-        && fb[43] == b'}'
-        && fb[7..43].iter().all(|&c| c == b'-' || c.is_ascii_hexdigit());
-    if volume {
-        return Some(Target::Volume(format!(r"\\?\{first}\").encode_utf16().collect()));
-    }
-    if !lettered && !unc {
-        return None;
-    }
-    Some(Target::Path(format!(r"\\?\{}", out.join("\\")).encode_utf16().collect()))
 }
 
 /// The names of `target` below `root` (both final paths), each one the validator passes; a target

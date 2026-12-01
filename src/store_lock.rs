@@ -14,7 +14,10 @@
 //!   own data folder takes that folder's inherited ACL (the user: full control), so either process
 //!   opens the other's lock file and meets a sharing violation while it is held.
 //! - The lock belongs to the FILE, not to the app: a portable copy's journal on a stick and the
-//!   installed copy's journal are two files with two locks, and no name has to be derived.
+//!   installed copy's journal are two files with two locks, and no name has to be derived. On a
+//!   FAT or exFAT stick (measured on FAT32) the lock works as on NTFS through the guard of shared
+//!   round 6; the window's look at a planted name reads its attributes without the tag query
+//!   FAT does not answer (`attributes_of`), and FAT holds no hard links to plant.
 //! - A killed holder leaves nothing to clear: Windows closes its handles and delete-on-close
 //!   removes the file (a power cut leaves a plain file, which the next `take` simply takes).
 //!
@@ -217,7 +220,7 @@ fn clear_planted(folder: &guard::OwnFolder, name: &str) -> Planted {
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, OBJ_CASE_INSENSITIVE, UNICODE_STRING};
-    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileAttributeTagInfo, FileStandardInfo, GetFileInformationByHandleEx, SYNCHRONIZE, SetFileInformationByHandle};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_DISPOSITION_INFO, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx, SYNCHRONIZE, SetFileInformationByHandle};
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     let wide: Vec<u16> = name.encode_utf16().collect();
     let len = (wide.len() * 2) as u16;
@@ -235,11 +238,7 @@ fn clear_planted(folder: &guard::OwnFolder, name: &str) -> Planted {
         return Planted::Wait;
     }
     let judge = || {
-        let mut tag = FILE_ATTRIBUTE_TAG_INFO { FileAttributes: 0, ReparseTag: 0 };
-        // SAFETY: the open handle and a struct of the size given.
-        if unsafe { GetFileInformationByHandleEx(h, FileAttributeTagInfo, (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) } == 0 {
-            return Planted::Wait;
-        }
+        let Some(attributes) = attributes_of(h) else { return Planted::Wait };
         // SAFETY: an all-zero FILE_STANDARD_INFO is a valid out-value.
         let mut st: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
         // SAFETY: the open handle and a struct of the size given.
@@ -248,10 +247,10 @@ fn clear_planted(folder: &guard::OwnFolder, name: &str) -> Planted {
         }
         // Reparse point 0x400, folder 0x10, offline 0x1000, recall on open 0x40000, recall on
         // data access 0x400000: not a plain file on the disk.
-        if tag.FileAttributes & (0x400 | 0x10 | 0x1000 | 0x40000 | 0x40_0000) != 0 || st.DeletePending || st.NumberOfLinks < 2 {
+        if attributes & (0x400 | 0x10 | 0x1000 | 0x40000 | 0x40_0000) != 0 || st.DeletePending || st.NumberOfLinks < 2 {
             return Planted::Wait;
         }
-        if tag.FileAttributes & 0x1 != 0 {
+        if attributes & 0x1 != 0 {
             return Planted::NotOurs;
         }
         let d = FILE_DISPOSITION_INFO { DeleteFile: true };
@@ -265,6 +264,35 @@ fn clear_planted(folder: &guard::OwnFolder, name: &str) -> Planted {
     // SAFETY: the handle opened above, closed once (the name goes with it when marked).
     unsafe { CloseHandle(h) };
     out
+}
+
+/// An open file's attributes (`clear_planted`'s judgement): from FileAttributeTagInfo, or, on a
+/// file system that does not answer that query (FAT32 and exFAT answer error 87, measured on a
+/// FAT32 stick; some servers 1 or 50), from FileBasicInfo: the judgement reads the attributes
+/// only, and a reparse bit there is waited out as any reparse point is. None for any other
+/// failure (waited out).
+fn attributes_of(h: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx};
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO { FileAttributes: 0, ReparseTag: 0 };
+    // SAFETY: the open handle and a struct of the size given.
+    if unsafe { GetFileInformationByHandleEx(h, FileAttributeTagInfo, (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) } != 0 {
+        return Some(tag.FileAttributes);
+    }
+    // The tag query's own error, read right after it.
+    attributes_untagged(h, std::io::Error::last_os_error().raw_os_error())
+}
+
+/// `attributes_of` once the tag query failed with `code`: from FileBasicInfo for the answers of a
+/// file system without the query (1, 50, 87); None for any other.
+fn attributes_untagged(h: windows_sys::Win32::Foundation::HANDLE, code: Option<i32>) -> Option<u32> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx};
+    if !matches!(code, Some(1 | 50 | 87)) {
+        return None;
+    }
+    // SAFETY: plain data, filled by the call.
+    let mut b: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the open handle and a struct of the size given.
+    (unsafe { GetFileInformationByHandleEx(h, FileBasicInfo, (&mut b as *mut FILE_BASIC_INFO).cast(), size_of::<FILE_BASIC_INFO>() as u32) } != 0).then_some(b.FileAttributes)
 }
 
 /// Who is working on a pending journal record (F26): the writing process's id and its start in

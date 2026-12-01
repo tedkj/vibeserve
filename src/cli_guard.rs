@@ -65,6 +65,28 @@
 //! - A reader that knows its file says so (`IfMissing`, `read_capped_with`): `Final` for a file
 //!   that may simply not be there (no pause per missing file), `Replaced` for one another
 //!   process keeps replacing by a move (longer looks across the move's gap).
+//! - FAT and exFAT (a stick, a card), measured on a FAT32 stick: every operation here works
+//!   there. Where the volume does not answer the attribute-and-tag query (error 87) the
+//!   attributes come from the basic query with tag 0 (a reparse bit there all the same is a link
+//!   of no known kind, `TAG_UNTOLD`: refused, never a plain file); a drive's root has index 0 and
+//!   is known by its volume's serial; the POSIX rename and delete are missing, so the classic ones
+//!   run (a replace waits while a reader holds the old file). The audit of every call is in
+//!   VibeSpace's DECISIONS ("FAT and exFAT"). There is LESS protection than on NTFS, and a caller
+//!   must know what is left:
+//!   - no permissions: any program of any account can rewrite or delete the app's own files on
+//!     such a volume (the held folder still keeps them from being swapped or renamed while held);
+//!   - no links of any kind exist there, so a walk cannot be led elsewhere;
+//!   - an id names a PLACE (where a name's entry sits), not a file: it moves when a name is
+//!     renamed to a longer one or moved (also while a handle is open), and another file can get
+//!     the same id later (measured: a folder deleted and made again, its new file with the old
+//!     file's index). What holds is the step-by-step compare (`rewalk`'s stored names and ids,
+//!     `read_part_at`'s size and time), never an id alone.
+//! - A lock that must answer "taken, try again" while its holder lets go takes
+//!   `lock_or_busy_at` / `OwnFolder::lock_or_busy` (a lock file being let go is `Busy`); `lock_at`
+//!   keeps its answers (`Io`, error 5, for that moment).
+//! - Bytes that must not stay in memory once used (an SSH key's text) are read with
+//!   `read_capped_wiped`; every capped reader wipes what it read on a refusal and the smaller
+//!   buffer when a file grew while it was read.
 //!
 //! SHARED FILE. Its home is VibeSpace (`src/cli_guard.rs`); every other VibeWare app copies it
 //! byte for byte and never edits its copy. A change is made in VibeSpace, tested there, and copied
@@ -135,6 +157,10 @@ const DIRECTORY: u32 = 0x10;
 const REPARSE: u32 = 0x400;
 /// IsReparseTagNameSurrogate: a symbolic link, junction or mount point (a name for elsewhere).
 const SURROGATE: u32 = 0x2000_0000;
+/// The tag given to a reparse point whose real tag the file system would not tell (`attributes`
+/// on a volume without FileAttributeTagInfo): the surrogate bit alone, so every judgement takes it
+/// for a link of no known kind (never a junction to judge by its target).
+const TAG_UNTOLD: u32 = SURROGATE;
 
 /// Why a path or an output file is refused: a code word for `error.state`, never a sentence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -962,13 +988,42 @@ impl Handle {
         (serial != 0 && file != [0; 16]).then_some((serial, file))
     }
 
-    /// FileAttributeTagInfo: attributes and reparse tag.
+    /// The serial of the volume it is on (`GetFileInformationByHandle`); None when unknown (zero).
+    fn volume_serial(&self) -> Option<u64> {
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+        let mut b: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the open handle and a struct to fill.
+        (unsafe { GetFileInformationByHandle(self.0, &mut b) } != 0 && b.dwVolumeSerialNumber != 0).then_some(u64::from(b.dwVolumeSerialNumber))
+    }
+
+    /// FileAttributeTagInfo: attributes and reparse tag. A file system that does not answer that
+    /// query (FAT32 and exFAT answer error 87, measured on a FAT32 stick; some servers 1 or 50)
+    /// gives the attributes from FileBasicInfo instead, with tag 0: such a volume holds no reparse
+    /// point. Should those attributes carry the reparse bit all the same (a failing NTFS disk
+    /// answering 87, say), the tag is `TAG_UNTOLD`, a name surrogate of no known kind: judged a
+    /// link everywhere, never a plain file or folder. Any other failure of the tag query stays a
+    /// failure (None), with its own error as the thread's last.
     fn attributes(&self) -> Option<(u32, u32)> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, GetFileInformationByHandleEx};
         let mut t: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
         // SAFETY: the open handle and a buffer of the size given (9: FileAttributeTagInfo).
         let ok = unsafe { GetFileInformationByHandleEx(self.0, 9, (&mut t as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) } != 0;
-        ok.then_some((t.FileAttributes, t.ReparseTag))
+        if ok {
+            return Some((t.FileAttributes, t.ReparseTag));
+        }
+        // The tag query's own error, read right after it.
+        self.attributes_untagged(last_code())
+    }
+
+    /// `attributes` once the tag query failed with `code`: from FileBasicInfo for the answers of a
+    /// file system without the query (1, 50, 87), the tag 0, or `TAG_UNTOLD` with the reparse bit;
+    /// None for any other answer.
+    fn attributes_untagged(&self, code: u32) -> Option<(u32, u32)> {
+        if !matches!(code, 1 | 50 | 87) {
+            return None;
+        }
+        let a = self.basic()?.FileAttributes;
+        Some((a, if a & REPARSE != 0 { TAG_UNTOLD } else { 0 }))
     }
 
     /// Where Windows says it really is, links resolved: `\\?\C:\...` (flags 0), or for a volume
@@ -1473,10 +1528,14 @@ fn rename_handle_as(file: windows_sys::Win32::Foundation::HANDLE, held: windows_
         // SAFETY: a plain conversion of a status code.
         if status >= 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)) }
     };
+    // The plain replace over a read-only file or a folder: NTFS answers access denied, FAT32 a
+    // name collision (both measured); read as NTFS's answer, the one every caller handles (a
+    // replace that was asked for is never "something is there").
+    let plain_replace = || attempt(FileRenameInformation, 1).map_err(|e| if matches!(e.raw_os_error(), Some(183 | 80)) { std::io::Error::from_raw_os_error(5) } else { e });
     let r = if replace {
         // Strict: the plain replace only where the file system has no extended class (it answers
         // one of these).
-        attempt(FileRenameInformationEx, FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS).or_else(|e| if !strict || matches!(e.raw_os_error(), Some(1 | 50 | 87 | 124)) { attempt(FileRenameInformation, 1) } else { Err(e) })
+        attempt(FileRenameInformationEx, FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS).or_else(|e| if !strict || matches!(e.raw_os_error(), Some(1 | 50 | 87 | 124)) { plain_replace() } else { Err(e) })
     } else {
         attempt(FileRenameInformation, 0)
     };
@@ -1781,6 +1840,9 @@ fn retried<T>(missing: IfMissing, once: impl Fn() -> Result<T, (ReadRefusal, Aga
 }
 
 const STATUS_DELETE_PENDING: i32 = 0xC000_0056_u32 as i32;
+/// A name whose file was deleted while handles on it stay open (NTFS's POSIX delete): an open of
+/// a lock file at that moment, measured in the two-locker hammer (Win32: access denied).
+const STATUS_FILE_DELETED: i32 = 0xC000_0123_u32 as i32;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -1920,18 +1982,88 @@ pub fn read_capped_with(path: &Checked, cap: u64, missing: IfMissing) -> Result<
     read_whole(open_input_with(path, missing)?, cap)
 }
 
-/// An open file read whole, at most `cap` bytes (`read_capped`, `read_capped_at`).
-fn read_whole(file: std::fs::File, cap: u64) -> Result<Vec<u8>, ReadRefusal> {
+/// `read_capped`, the bytes handed back as `Wiped`: overwritten with zeros when dropped (an SSH
+/// key's text, a password file). Every refusal and every byte as `read_capped` gives them.
+pub fn read_capped_wiped(path: &Checked, cap: u64) -> Result<Wiped, ReadRefusal> {
+    read_capped(path, cap).map(Wiped)
+}
+
+/// Bytes overwritten with zeros when dropped (`read_capped_wiped`). Read them through `Deref`; a
+/// copy the caller makes (a `String`, a parsed key) is the caller's to wipe. Never printed
+/// (`Debug` shows the length only).
+pub struct Wiped(Vec<u8>);
+
+impl std::ops::Deref for Wiped {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Wiped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Wiped({} bytes)", self.0.len())
+    }
+}
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Every byte overwritten with zero, by writes the compiler may not leave out (memory about to be
+/// let go is otherwise a dead store it removes).
+fn wipe(b: &mut [u8]) {
+    for x in b.iter_mut() {
+        // SAFETY: a valid, aligned, exclusive reference to one byte.
+        unsafe { std::ptr::write_volatile(x, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// An open file read whole, at most `cap` bytes (`read_capped`, `read_capped_at`): checked on the
+/// open file and while reading, so no more than `cap` and one byte is ever read. The buffer is
+/// sized from the file's length, one byte more to see its end without growing; a file that grows
+/// while it is read gets a larger buffer and the smaller one is wiped before it is let go, as is
+/// everything read when the answer is a refusal, so no copy of what was read stays behind in
+/// memory let go (the bytes handed back are the caller's: `read_capped_wiped`).
+fn read_whole(mut file: std::fs::File, cap: u64) -> Result<Vec<u8>, ReadRefusal> {
     use std::io::Read;
     let len = file.metadata().map_err(ReadRefusal::Io)?.len();
     if len > cap {
         return Err(ReadRefusal::TooBig);
     }
-    let mut buf = Vec::with_capacity(len as usize);
-    file.take(cap.saturating_add(1)).read_to_end(&mut buf).map_err(ReadRefusal::Io)?;
-    if buf.len() as u64 > cap {
+    // The most ever held: `cap` and one byte (what tells "over the cap").
+    let most = usize::try_from(cap.saturating_add(1)).unwrap_or(usize::MAX);
+    let mut buf = vec![0u8; (len as usize).saturating_add(1).min(most)];
+    let mut got = 0usize;
+    loop {
+        if got == buf.len() {
+            if got >= most {
+                wipe(&mut buf);
+                return Err(ReadRefusal::TooBig);
+            }
+            let mut bigger = vec![0u8; buf.len().saturating_mul(2).clamp(got + 1, most)];
+            bigger[..got].copy_from_slice(&buf);
+            wipe(&mut buf);
+            buf = bigger;
+        }
+        match file.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                wipe(&mut buf);
+                return Err(ReadRefusal::Io(e));
+            }
+        }
+    }
+    if got as u64 > cap {
+        wipe(&mut buf);
         return Err(ReadRefusal::TooBig);
     }
+    buf.truncate(got);
     Ok(buf)
 }
 
@@ -2153,8 +2285,10 @@ impl Walked {
     /// serial and file id of the root and of every part): every step whose identity both walks
     /// know must match, and the last one must be known to both. A step unknown to one of them is
     /// skipped: an unseen middle folder (passed blind: `steps_unseen`), or a root whose identity a
-    /// file system does not give (FAT and exFAT may read a root's index as 0: unknown); the last
-    /// part never. A file system that keeps no identities at all is never the same. Two walks of
+    /// file system does not give; the last part never. A local drive's root that has no id (FAT and
+    /// exFAT read a root's index as 0) is known by its volume's serial, so a walk of such a root
+    /// alone is the same as another walk of it, and a stick swapped under the same letter is not.
+    /// A file system that keeps no identities at all is never the same. Two walks of
     /// a share (`walk_share`) must have proved the same server at their roots (a drive letter
     /// remapped to another server meanwhile is never the same place, whatever the names); a walk
     /// of a share and one of a drive are never the same. Two share walks whose server gives no
@@ -2413,9 +2547,124 @@ fn volume_name_len(s: &[u16]) -> Option<usize> {
 /// for certain.
 const LOCAL_DEVICES: &[&str] = &[r"\Device\Harddisk", r"\Device\CdRom", r"\Device\Floppy", r"\Device\VeraCryptVolume", r"\Device\ImDisk"];
 
-/// One of this PC's own block devices (`LOCAL_DEVICES`), by its device name.
-fn local_device(dev: &[u16]) -> bool {
+/// One of this PC's own block devices (`LOCAL_DEVICES`), by its device name as `QueryDosDeviceW`
+/// gives it (`\Device\HarddiskVolume3`; letters compared case-blind). Pure.
+pub fn local_device(dev: &[u16]) -> bool {
     LOCAL_DEVICES.iter().any(|p| starts_ci(dev, p))
+}
+
+/// Whether a root name (`C:`, or `Volume{guid}` without its prefix; any other name is not) is one of this PC's own disks
+/// now: its device in this logon session's table (`QueryDosDeviceW`, read on this PC: nothing is
+/// opened or contacted) is one of `LOCAL_DEVICES`. A subst drive (its device is a path), a
+/// mapped drive, a user-mode file system, a name no device has or a table that cannot be read:
+/// not.
+pub fn local_root(name: &[u16]) -> bool {
+    // Only a drive letter or a volume's GUID name: any other DOS name whose device is a disk
+    // (`PhysicalDrive0`, `Harddisk0Partition1`) is a whole disk or partition, never a root.
+    let root_name = (name.len() == 2 && letter(name[0]) && name[1] == COLON) || volume_name_len(name) == Some(name.len());
+    root_name && matches!(dos_units(name), DosName::Is(d) if d.len() <= MAX_DEVICE_NAME && local_device(&d))
+}
+
+/// Where a link points, read from its reparse data (`link_target`, `parse_reparse`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// A drive or share path as a final path spells it (`\\?\C:\x`, `\\?\UNC\host\share\x`).
+    Path(Vec<u16>),
+    /// The root of a volume by its GUID (`\\?\Volume{...}\`): a mount point.
+    Volume(Vec<u16>),
+}
+
+/// Where the link held open AS ITSELF (`item`: opened with FILE_OPEN_REPARSE_POINT and read
+/// access to its attributes) points, read from its reparse data on that handle
+/// (FSCTL_GET_REPARSE_POINT: nothing is followed, nothing contacted); `here` is the folder the
+/// link is in (for a relative symbolic link). None for a link of another kind, a file system
+/// that keeps none (FAT and exFAT answer error 1) or a target that cannot be read (`parse_reparse`).
+/// Saying where a link points is all it does: whether the app may go there is the app's to judge.
+pub fn link_target(item: &impl std::os::windows::io::AsRawHandle, here: &[u16]) -> Option<LinkTarget> {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut got = 0u32;
+    // SAFETY: the caller's open handle, no input, an output buffer of the length given.
+    let ok = unsafe { DeviceIoControl(item.as_raw_handle() as _, FSCTL_GET_REPARSE_POINT, std::ptr::null(), 0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut got, std::ptr::null_mut()) } != 0;
+    if !ok {
+        return None;
+    }
+    buf.truncate((got as usize).min(buf.len()));
+    parse_reparse(&buf, here)
+}
+
+/// A REPARSE_DATA_BUFFER (tag, data length, reserved, the substitute name's offset and length,
+/// the print name's, a symbolic link's flags, then the names) read as a target
+/// (`resolve_target`): a junction or mount point, or a symbolic link (absolute, or relative to
+/// `here`). None for any other tag or a buffer that does not hold what it says. Pure.
+pub fn parse_reparse(buf: &[u8], here: &[u16]) -> Option<LinkTarget> {
+    let u16_at = |o: usize| buf.get(o..o + 2).map(|x| u16::from_le_bytes([x[0], x[1]]));
+    let u32_at = |o: usize| buf.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    let (names, relative) = match u32_at(0)? {
+        MOUNT_POINT => (16, false),                // a junction or mount point
+        0xA000_000C => (20, u32_at(16)? & 1 != 0), // a symbolic link (SYMLINK_FLAG_RELATIVE)
+        _ => return None,
+    };
+    let (off, len) = (usize::from(u16_at(8)?), usize::from(u16_at(10)?));
+    let raw = buf.get(names..)?.get(off..off.checked_add(len)?)?;
+    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    resolve_target(&units, relative, here)
+}
+
+/// A link's substitute name as a final path spells it, its `.` and `..` steps taken out: an
+/// absolute one (`\??\C:\x`, `\??\UNC\host\share\x`) with `\\?\` for `\??\`, a volume's root by
+/// its GUID (`\??\Volume{...}\`, a mount point) as `LinkTarget::Volume`; a relative symbolic
+/// link's joined to `here` (the folder it is in). None for anything else (a name relative to a
+/// drive's root or current folder, `/` in it, an empty step, `..` past the drive or share, a
+/// folder below a volume's GUID, another object namespace). Pure.
+pub fn resolve_target(raw: &[u16], relative: bool, here: &[u16]) -> Option<LinkTarget> {
+    // A control unit (a NUL above all: `\??\C:\a<NUL>evil` would be `\\?\C:\a` to any caller that
+    // ends the text at a NUL) is no name a path step has: never a target.
+    if raw.iter().any(|&c| c < 0x20) {
+        return None;
+    }
+    let s = String::from_utf16(raw).ok()?;
+    if s.contains('/') {
+        return None;
+    }
+    let full = if relative {
+        if s.is_empty() || s.starts_with('\\') || s.as_bytes().get(1) == Some(&b':') {
+            return None;
+        }
+        format!("{}\\{s}", String::from_utf16(here).ok()?.trim_end_matches('\\'))
+    } else {
+        format!(r"\\?\{}", s.strip_prefix(r"\??\")?)
+    };
+    let rest = full.strip_prefix(r"\\?\")?.trim_end_matches('\\');
+    let mut out: Vec<&str> = Vec::new();
+    for (i, c) in rest.split('\\').enumerate() {
+        match c {
+            "" => return None,
+            "." if i > 0 => {}
+            ".." if i > 0 => {
+                // The drive (`C:`) or the share (`UNC\host\share`) is never left.
+                let keep = if out.first().is_some_and(|f| f.eq_ignore_ascii_case("UNC")) { 3 } else { 1 };
+                if out.len() <= keep {
+                    return None;
+                }
+                out.pop();
+            }
+            _ => out.push(c),
+        }
+    }
+    let first = out.first()?;
+    let fb = first.as_bytes();
+    let lettered = fb.len() == 2 && fb[0].is_ascii_alphabetic() && fb[1] == b':';
+    let unc = first.eq_ignore_ascii_case("UNC") && out.len() >= 3;
+    let volume = !relative && out.len() == 1 && fb.len() == 44 && fb[..7].eq_ignore_ascii_case(b"Volume{") && fb[43] == b'}' && fb[7..43].iter().all(|&c| c == b'-' || c.is_ascii_hexdigit());
+    if volume {
+        return Some(LinkTarget::Volume(format!(r"\\?\{first}\").encode_utf16().collect()));
+    }
+    if !lettered && !unc {
+        return None;
+    }
+    Some(LinkTarget::Path(format!(r"\\?\{}", out.join("\\")).encode_utf16().collect()))
 }
 
 /// A network redirector's device name (SMB, WebDAV, a remote desktop's drives, WSL's 9P).
@@ -2642,7 +2891,11 @@ impl Walker<'_> {
             Some(p) if network_device(&p) => return Err(WalkRefusal::Network.into()),
             _ => return Err(WalkRefusal::Device.into()),
         }
-        let id = h.identity();
+        // A root whose file system gives it no id (FAT and exFAT read a root's index as 0,
+        // measured) is known by its volume's serial: it is still a folder that can be held and
+        // compared with itself (`Walked::same_as`), and another volume under the same letter is not
+        // it. A root with an id keeps it.
+        let id = h.identity().or_else(|| h.volume_serial().map(|s| (s, [0; 16])));
         Ok(Trail { root: text, held: Held(h), names: Vec::new(), ids: vec![id], folder: true, unseen: 0 })
     }
 
@@ -3667,19 +3920,61 @@ pub struct Lock {
 /// link's target. Held by another: `Busy`. A lock left by a power loss is a plain file and is
 /// taken again (a read-only one is made writable by its handle first, once: never a loop).
 pub fn lock_at(folder: &Held, name: &OsStr) -> Result<Lock, AtError> {
+    lock_with(folder, name, false)
+}
+
+/// For the app's OWN folders only: `lock_at`, except that a lock file being let go is `Busy`, the
+/// answer a caller can wait out, never `Io` or `Link`. When its holder lets go (delete-on-close)
+/// while any other handle is still open on it (another taker's look, antivirus, the indexer), the
+/// name stays for that moment, delete-pending: an open of it is refused with STATUS_DELETE_PENDING
+/// or, once NTFS's POSIX delete took the file, STATUS_FILE_DELETED (Win32 says access denied, os
+/// error 5, for both, the same as a real denial: measured on NTFS and FAT32 by two lockers
+/// hammering one lock), a handle opened just before sees `DeletePending` (and on NTFS no name
+/// left, a link count of 0), and reopening such a handle is refused the same way. `lock_at` answers
+/// those as it always did (`Io` with error 5, or `Link`), and the family's store lock reads them
+/// as a lock that is stuck; a caller that reads `Io` as "this cannot be locked at all" takes this
+/// one. Every other answer is `lock_at`'s, unchanged.
+pub fn lock_or_busy_at(folder: &Held, name: &OsStr) -> Result<Lock, AtError> {
+    lock_with(folder, name, true)
+}
+
+/// `lock_at` (`pending_busy` false: every answer as it always was) or `lock_or_busy_at` (true: a
+/// delete-pending lock file is `Busy`).
+fn lock_with(folder: &Held, name: &OsStr, pending_busy: bool) -> Result<Lock, AtError> {
     use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
-    use windows_sys::Win32::Foundation::GENERIC_WRITE;
-    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, SYNCHRONIZE};
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, ReOpenFile, SYNCHRONIZE};
     let n = plain_units(name).ok_or(AtError::Name)?;
-    let (look, _) = nt_open(folder.raw(), &n, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT).map_err(at_status)?;
+    let (look, _) = nt_open(folder.raw(), &n, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT).map_err(|s| match s {
+        STATUS_DELETE_PENDING | STATUS_FILE_DELETED if pending_busy => AtError::Busy,
+        s => at_status(s),
+    })?;
     regular(&look)?;
-    if look.standard().is_none_or(|s| s.NumberOfLinks != 1) {
+    let standard = look.standard();
+    if pending_busy && standard.as_ref().is_some_and(|s| s.DeletePending) {
+        return Err(AtError::Busy);
+    }
+    if standard.is_none_or(|s| s.NumberOfLinks != 1) {
         return Err(AtError::Link);
     }
     // A read-only lock file left behind (the app's own) is made writable by its handle, once.
     make_writable(&look)?;
-    let held = reopen(&look, GENERIC_WRITE | DELETE, 0, FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT).map_err(|e| if e.raw_os_error() == Some(32) { AtError::Busy } else { AtError::Io(e) })?;
-    Ok(Lock { _file: into_file(held) })
+    // SAFETY: the open handle `look`; the new handle is owned by `Handle` below.
+    let h = unsafe { ReOpenFile(look.0, GENERIC_WRITE | DELETE, 0, FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT) };
+    if h == INVALID_HANDLE_VALUE {
+        // SAFETY: a plain read of this thread's last status, right after the failed call.
+        let status = unsafe { RtlGetLastNtStatus() };
+        let e = std::io::Error::last_os_error();
+        return Err(match e.raw_os_error() {
+            Some(32) => AtError::Busy,
+            // ERROR_DELETE_PENDING, or access denied that is really a delete pending or a file
+            // already deleted.
+            Some(303) if pending_busy => AtError::Busy,
+            Some(5) if pending_busy && matches!(status, STATUS_DELETE_PENDING | STATUS_FILE_DELETED) => AtError::Busy,
+            _ => AtError::Io(e),
+        });
+    }
+    Ok(Lock { _file: into_file(Handle(h)) })
 }
 
 // ---------- the person's folders, by handle ----------
@@ -3826,6 +4121,14 @@ fn asked<T>(h: &Handle, ask: impl FnOnce(&Handle) -> T) -> Option<T> {
     same_object(h, FILE_READ_ATTRIBUTES | SYNCHRONIZE).map(|o| ask(&o))
 }
 
+/// Whether the caller's open item is a folder, asked through its handle (or a second one opened
+/// from it, `asked`); false when that cannot be told (the rename then answers for itself).
+fn item_is_folder(item: &impl std::os::windows::io::AsRawHandle) -> bool {
+    // Borrowed: never closed here.
+    let me = std::mem::ManuallyDrop::new(Handle(item.as_raw_handle() as _));
+    asked(&me, |l| l.attributes()).flatten().is_some_and(|(a, _)| a & DIRECTORY != 0)
+}
+
 /// The open item `item` (opened with DELETE access: `open_in`) renamed to `name` inside the folder
 /// held by `folder`, by both handles (FILE_RENAME_INFORMATION with the folder as `RootDirectory`):
 /// whatever paths now lead to, it lands in that folder under that one name (`person_name`).
@@ -3835,7 +4138,8 @@ fn asked<T>(h: &Handle, ask: impl FnOnce(&Handle) -> T) -> Option<T> {
 /// replace may take: the entry at `name` is looked at as itself first (`look_name`); one there
 /// under another name (`name` a short alias: `REPORT~1.TXT` for `Report for 2025.txt`) is
 /// `Exists`, a folder there is `NotAFile`, a read-only file there is `Io` with
-/// ERROR_FILE_READ_ONLY (6009; never cleared), and a name that cannot be looked at is refused
+/// ERROR_FILE_READ_ONLY (6009; never cleared), a file there under a FOLDER item is `Io` with
+/// ERROR_DIRECTORY (267, NTFS's own answer, which FAT would not give), and a name that cannot be looked at is refused
 /// with that answer: never replaced. What remains: an entry put at the name between that look and
 /// the rename is replaced (the same instant every replace by name has). A share: Windows' SMB
 /// protocol wants no root handle for a rename (MS-FSCC), so a server may refuse this (`Io`); not
@@ -3847,6 +4151,10 @@ pub fn rename_into(item: &impl std::os::windows::io::AsRawHandle, folder: &impl 
             AtName::Alias => return Err(AtError::Exists),
             AtName::Here(a) if a & DIRECTORY != 0 => return Err(AtError::NotAFile),
             AtName::Here(a) if a & 1 != 0 => return Err(AtError::Io(std::io::Error::from_raw_os_error(READ_ONLY_FILE))),
+            // A FOLDER over a file: NTFS refuses the rename itself (ERROR_DIRECTORY, 267), FAT32
+            // replaces the file with the folder (both measured): refused here with NTFS's answer,
+            // so both file systems answer alike.
+            AtName::Here(_) if item_is_folder(item) => return Err(AtError::Io(std::io::Error::from_raw_os_error(267))),
             AtName::Here(_) | AtName::Absent => {}
         }
     }
@@ -4205,6 +4513,12 @@ impl OwnFolder {
     /// The lock file `name` taken in the folder (`lock_at`).
     pub fn lock(&self, name: &str) -> Result<Lock, AtError> {
         lock_at(&self.held, OsStr::new(name))
+    }
+
+    /// The lock file `name` taken in the folder, a lock file being let go answered `Busy`
+    /// (`lock_or_busy_at`).
+    pub fn lock_or_busy(&self, name: &str) -> Result<Lock, AtError> {
+        lock_or_busy_at(&self.held, OsStr::new(name))
     }
 }
 

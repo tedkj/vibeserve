@@ -1048,23 +1048,28 @@ enum Looked {
     Unknown,
 }
 
-/// What is at `units` (exact UTF-16, a full path), looked at as itself, never followed.
+/// What is at `units` (exact UTF-16, a full path), looked at as itself, never followed. The
+/// attributes and tag come from the shared guard's `stat_handle`, which reads the basic attributes
+/// where a volume has no attribute-and-tag query (FAT32 and exFAT answer error 87: every step on a
+/// stick read as "could not be looked at" before), a reparse bit there being a link of no known
+/// kind.
 fn look(units: &[u16]) -> Looked {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandleEx, OPEN_EXISTING};
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
     let w: Vec<u16> = units.iter().copied().chain([0]).collect();
-    // SAFETY: a NUL-ended path; attributes only, the link itself (never followed); closed below.
+    // SAFETY: a NUL-ended path; attributes only, the link itself (never followed).
     let h = unsafe { CreateFileW(w.as_ptr(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut()) };
     if h == INVALID_HANDLE_VALUE {
         let e = std::io::Error::last_os_error();
         return if matches!(e.raw_os_error(), Some(2 | 3 | 123 | 161)) { Looked::Missing } else { Looked::Unknown };
     }
-    // SAFETY: the open handle and a struct of the size given.
-    let mut t: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandleEx(h, FileAttributeTagInfo, (&mut t as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) } != 0;
-    // SAFETY: the handle opened above, closed once.
-    unsafe { CloseHandle(h) };
-    if ok { Looked::Is(t.FileAttributes, t.ReparseTag) } else { Looked::Unknown }
+    // SAFETY: the handle just opened, owned (and closed once) by the File from here on.
+    let f = unsafe { std::fs::File::from_raw_handle(h as _) };
+    match guard::stat_handle(&f) {
+        Ok(e) => Looked::Is(e.attributes, e.tag),
+        Err(_) => Looked::Unknown,
+    }
 }
 
 /// The root folder as the window has it.
