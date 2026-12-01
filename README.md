@@ -103,7 +103,7 @@ A real run against a test folder (its path shortened), trimmed where it says `..
 > VibeServe-cli.exe path /c9300-universalk9.bin
 {
   "app": "vibeserve",
-  "version": "0.1.0-preview",
+  "version": "0.2.0-preview",
   "contract": 2,
   "elevated": false,
   "command": "path",
@@ -189,7 +189,7 @@ Kenneth Johansen" (right-click › Properties › Digital Signatures). Compare t
 with the one in `SHA256SUMS.txt` on the release page:
 
 ```powershell
-Get-FileHash .\VibeServe_0.1.0-preview_x64-setup.exe
+Get-FileHash .\VibeServe_0.2.0-preview_x64-setup.exe
 ```
 
 ## Building from source
