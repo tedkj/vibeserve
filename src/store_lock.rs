@@ -247,13 +247,13 @@ fn clear_planted(folder: &guard::OwnFolder, name: &str) -> Planted {
         }
         // Reparse point 0x400, folder 0x10, offline 0x1000, recall on open 0x40000, recall on
         // data access 0x400000: not a plain file on the disk.
-        if attributes & (0x400 | 0x10 | 0x1000 | 0x40000 | 0x40_0000) != 0 || st.DeletePending || st.NumberOfLinks < 2 {
+        if attributes & (0x400 | 0x10 | 0x1000 | 0x40000 | 0x40_0000) != 0 || st.DeletePending != 0 || st.NumberOfLinks < 2 {
             return Planted::Wait;
         }
         if attributes & 0x1 != 0 {
             return Planted::NotOurs;
         }
-        let d = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let d = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: the open handle (DELETE access) and the struct of the size given.
         if unsafe { SetFileInformationByHandle(h, 4 /* FileDispositionInfo */, (&d as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32) } == 0 {
             return Planted::Wait;

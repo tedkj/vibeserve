@@ -31,7 +31,7 @@ dev-hooks = []
 [dependencies]
 # Pinned exactly, as in VibeFTP: the testing crate below must match it, and the VibeWare
 # design system is tuned to this renderer.
-slint = { version = "=1.18.1", default-features = false, features = [
+slint = { version = "=1.19.1", default-features = false, features = [
     "std",
     "compat-1-2",
     "backend-winit",
@@ -46,7 +46,7 @@ serde_json = "1"
 # crate and key). No dependencies of its own.
 minisign-verify = "0.3"
 # Gdi and Dwm: the window fitted into its monitor's work area at start.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
@@ -92,14 +92,14 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [build-dependencies]
-slint-build = "=1.18.1"
+slint-build = "=1.19.1"
 embed-resource = "3.0.12"
 
 [dev-dependencies]
-i-slint-backend-testing = { version = "=1.18.1", features = ["renderer-software"] }
+i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
 png = "0.18"
 # A named pipe that never answers stands in for prefs.json on a dead share (window tests).
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 codegen-units = 1
@@ -107,8 +107,3 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
-
-# Slint 1.18.1 with one fix: a Text losing its repaints after a text layout cache sweep
-# (vendor/README.md). Remove once upstream has it.
-[patch.crates-io]
-i-slint-core = { path = "vendor/i-slint-core-1.18.1" }

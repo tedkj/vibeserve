@@ -1550,7 +1550,7 @@ fn rename_handle_as(file: windows_sys::Win32::Foundation::HANDLE, held: windows_
 fn delete_open(file: &std::fs::File) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, SetFileInformationByHandle};
-    let d = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let d = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the open file (opened with DELETE access) and the struct of the size given.
     unsafe { SetFileInformationByHandle(file.as_raw_handle() as _, 4, (&d as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32) };
 }
@@ -3866,7 +3866,7 @@ fn delete_judged(folder: &Held, name: &OsStr, still: &dyn Fn(&Handle) -> bool) -
     // The app's own file: a read-only one with one name is made writable by its handle, then
     // deleted (a read-only hard link is `Link`: the other name's flag is never touched).
     make_writable(&h)?;
-    let d = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let d = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the open file (opened with DELETE access) and the struct of the size given (4: FileDispositionInfo).
     if unsafe { SetFileInformationByHandle(h.0, 4, (&d as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32) } == 0 {
         return Err(last_at());
@@ -3963,7 +3963,7 @@ fn lock_with(folder: &Held, name: &OsStr, pending_busy: bool) -> Result<Lock, At
     })?;
     regular(&look)?;
     let standard = look.standard();
-    if pending_busy && standard.as_ref().is_some_and(|s| s.DeletePending) {
+    if pending_busy && standard.as_ref().is_some_and(|s| s.DeletePending != 0) {
         return Err(AtError::Busy);
     }
     if standard.is_none_or(|s| s.NumberOfLinks != 1) {
@@ -4227,7 +4227,7 @@ fn delete_classic(h: windows_sys::Win32::Foundation::HANDLE, ignore_readonly: bo
     use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE, SetFileInformationByHandle};
     let map = |e: std::io::Error| denied_or_read_only(h, e);
     let delete = || {
-        let d = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let d = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: the caller's open handle (DELETE access) and the struct of the size given (4:
         // FileDispositionInfo).
         if unsafe { SetFileInformationByHandle(h, 4, (&d as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }

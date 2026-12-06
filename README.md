@@ -217,7 +217,7 @@ links, with its licence text), and the installer puts it and `LICENSE` next to t
 
 [AGPL-3.0](LICENSE) (AGPL-3.0-only). Use it, change it, share it. If you hand out a changed
 version, or run one as a service for other people, you share your changes under the same license.
-Slint is used under its GPLv3 option. `vendor/` holds Slint's `i-slint-core` 1.18.1 with one small
-repaint fix; `vendor/README.md` says what changed and why.
+Slint is used under its GPLv3 option, as published (`vendor/README.md` says why the patched copy
+it once carried is gone).
 
 Made in Norway by Ted K. Johansen.

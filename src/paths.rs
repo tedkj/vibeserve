@@ -1183,7 +1183,7 @@ fn local_ntfs(dir: &File, fin: &[u16]) -> bool {
 /// same name.
 fn delete_by_handle(f: &File) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle};
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: our handle and a struct of the size given.
     unsafe { SetFileInformationByHandle(f.as_raw_handle() as _, FileDispositionInfo, (&info as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32) != 0 }
 }
@@ -1199,7 +1199,7 @@ fn rename_to(f: &File, target: &[u16]) -> std::io::Result<()> {
     let p = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
     // SAFETY: the buffer is large enough for the struct and the name after it.
     unsafe {
-        (*p).Anonymous.ReplaceIfExists = false;
+        (*p).Anonymous.ReplaceIfExists = 0;
         (*p).RootDirectory = std::ptr::null_mut();
         (*p).FileNameLength = (target.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(target.as_ptr(), (*p).FileName.as_mut_ptr(), target.len());

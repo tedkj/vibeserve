@@ -967,7 +967,7 @@ pub fn watch(f: Box<dyn Fn() + Send + Sync>) -> Option<Watch> {
     let ctx = Box::into_raw(Box::new(f));
     let mut h: HANDLE = std::ptr::null_mut();
     // SAFETY: a static callback and a context that lives until the cancel in Drop.
-    let r = unsafe { NotifyUnicastIpAddressChange(AF_UNSPEC, Some(changed), ctx as *const _, false, &mut h) };
+    let r = unsafe { NotifyUnicastIpAddressChange(AF_UNSPEC, Some(changed), ctx as *const _, 0, &mut h) };
     if r != 0 {
         // SAFETY: never registered: ours to free.
         drop(unsafe { Box::from_raw(ctx) });
