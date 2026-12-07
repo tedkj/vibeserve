@@ -410,6 +410,8 @@ export component Field {
             horizontal-stretch: 1;
             clip: true;
             input := TextInput {
+                // The enclosing component speaks for it to a screen reader, as Slint's LineEdit does.
+                accessible-role: none;
                 // A bare TextInput does not scroll, and with `width: 100%` its minimum (its
                 // text's width) grows the clip with it, so a long path ran past the border.
                 // Sized and moved here instead, keeping the cursor in view (as Slint's
