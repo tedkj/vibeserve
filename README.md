@@ -32,7 +32,9 @@ server is in here to surprise a customer's network.
   blocked. While no Private network is active (a Public network such as a cafe's Wi-Fi), the
   servers listen on this PC only, unless a firewall rule of your own lets their ports in. The app itself never
   runs elevated. The helper is this same program, VibeServe.exe, started again with
-  administrator rights. The Windows prompt shows its publisher. Check it before you agree.
+  administrator rights. The Windows prompt shows its publisher. Check it before you agree. It
+  also works when a standard user types an administrator's name and password (or PIN) at the
+  Windows prompt.
 - Its settings live in `%APPDATA%\com.tedkj.vibeserve`. The daily syslog files, when you turn
   them on, go to `%LOCALAPPDATA%\com.tedkj.vibeserve\syslog` or a folder you pick.
 - **Uninstalling** removes the two exes, the licence files, the Start menu shortcut and the entry
