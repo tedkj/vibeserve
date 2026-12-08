@@ -1,6 +1,6 @@
 [package]
 name = "vibeserve"
-version = "0.2.1-preview"
+version = "0.2.2-preview"
 description = "VibeServe: TFTP, syslog and a folder over HTTP for configs, firmware and logs on your network, running only while it is open."
 authors = ["Ted K. Johansen"]
 license = "AGPL-3.0-only"
