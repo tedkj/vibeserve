@@ -22,6 +22,8 @@ server is in here to surprise a customer's network.
   link or junction that leads out is refused before a byte is sent.
 - **Writes are off** at every start, each with its own switch. When on, they only create new files
   (an existing name is refused), and a failed transfer removes only its own temporary file.
+  Because an existing name is refused, someone allowed to upload can tell that a hidden file of
+  that name exists, though never read it.
 - **Windows Firewall:** a per-user app can't add a firewall rule itself. Turning on the first
   server offers one Windows prompt for a short-lived helper that adds allow rules for VibeServe's
   own ports, for your local subnet only and on Private networks only, and removes them again when

@@ -3,7 +3,9 @@
 //! decline) as `VibeServe.exe --firewall <32 hex> <parent pid>`. The app never runs elevated.
 //!
 //! The app makes a named pipe with a random name (128 bits from the system's generator) and a
-//! DACL with one entry, the current user's SID; first instance only, no remote clients. It takes
+//! DACL for the current user's SID, plus elevated Administrators (a standard user who types an
+//! administrator's password at the prompt gets a helper that runs as that administrator);
+//! first instance only, no remote clients. It takes
 //! as its client only the process it launched, running this exe (`QueryFullProcessImageNameW`,
 //! compared by file identity, `FILE_ID_INFO`, never by path); the helper connects at
 //! identification level only and checks the pipe's server the same way.
@@ -501,65 +503,41 @@ impl Launcher for Elevated {
     }
 }
 
-/// A security descriptor whose DACL allows only the current user (read and write).
-struct UserOnly {
-    _token_user: Vec<u64>,
-    _acl: Vec<u64>,
-    sd: Box<windows_sys::Win32::Security::SECURITY_DESCRIPTOR>,
+/// The pipe's permissions: the current user, and elevated Administrators. When a standard user
+/// types an administrator's password at the UAC prompt, the helper runs as that administrator,
+/// not as the user; the Administrators entry lets it connect. It counts only in an elevated
+/// token (in a standard one the group is deny-only), and the real gate stays the check that the
+/// client is the very process the app launched, running this exe (`client_is`).
+pub(crate) fn pipe_sddl(user_sid: &str) -> String {
+    format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;BA)")
 }
 
-fn user_only() -> Option<UserOnly> {
-    use windows_sys::Win32::Security::*;
-    let mut tok: HANDLE = std::ptr::null_mut();
-    // SAFETY: the current process's token, query only; closed below.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) } == 0 {
-        return None;
-    }
-    let mut need = 0u32;
-    unsafe { GetTokenInformation(tok, TokenUser, std::ptr::null_mut(), 0, &mut need) };
-    let mut tu = vec![0u64; (need as usize).div_ceil(8).max(8)];
-    let ok = unsafe { GetTokenInformation(tok, TokenUser, tu.as_mut_ptr().cast(), (tu.len() * 8) as u32, &mut need) } != 0;
-    unsafe { CloseHandle(tok) };
-    if !ok {
-        return None;
-    }
-    // SAFETY: the buffer holds a TOKEN_USER written by the call above.
-    let sid = unsafe { (*(tu.as_ptr() as *const TOKEN_USER)).User.Sid };
-    let sid_len = unsafe { GetLengthSid(sid) } as usize;
-    let acl_len = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>() + sid_len;
-    let mut acl = vec![0u64; acl_len.div_ceil(8)];
-    let pacl = acl.as_mut_ptr() as *mut ACL;
-    // SAFETY: an ACL buffer of `acl_len` bytes; one ACE for the user's SID.
-    unsafe {
-        if InitializeAcl(pacl, acl_len as u32, ACL_REVISION) == 0 || AddAccessAllowedAce(pacl, ACL_REVISION, GENERIC_READ | GENERIC_WRITE, sid) == 0 {
-            return None;
-        }
-    }
-    let mut sd: Box<SECURITY_DESCRIPTOR> = Box::new(unsafe { std::mem::zeroed() });
-    let psd = (&mut *sd as *mut SECURITY_DESCRIPTOR).cast();
-    // SAFETY: a descriptor in our memory, the DACL above (both outlive the pipe's creation).
-    unsafe {
-        if InitializeSecurityDescriptor(psd, 1 /* SECURITY_DESCRIPTOR_REVISION */) == 0 || SetSecurityDescriptorDacl(psd, 1, pacl, 0) == 0 {
-            return None;
-        }
-    }
-    Some(UserOnly { _token_user: tu, _acl: acl, sd })
-}
-
-/// The app's end of a pipe: a random name, the current user only, one instance, local clients
-/// only, overlapped (every wait has a deadline). Its handle and its 32-hex id.
+/// The app's end of a pipe: a random name, the current user (and elevated Administrators) only,
+/// one instance, local clients only, overlapped (every wait has a deadline). Its handle and its
+/// 32-hex id.
 fn make_pipe() -> Result<(OwnedHandle, String), String> {
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
-    let sec = user_only().ok_or("the pipe's permissions could not be made")?;
+    let sid = firewall::user_sid();
+    if sid.is_empty() {
+        return Err("this account's identity could not be read".into());
+    }
+    let sddl = crate::host::wide(&pipe_sddl(sid));
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated SDDL string; the descriptor is freed with LocalFree below.
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+        return Err("the pipe's permissions could not be made".into());
+    }
     let mut id = [0u8; 16];
     crate::host::random_bytes(&mut id);
     let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
     let name = crate::host::wide(&pipe_path(&id));
-    let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: (&*sec.sd as *const _) as *mut _, bInheritHandle: 0 };
+    let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
     // SAFETY: a NUL-terminated name and the attributes above, alive through the call.
     let h = unsafe { CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 4096, 0, &sa) };
-    drop(sec);
+    // SAFETY: allocated by the conversion above, no longer used.
+    unsafe { LocalFree(sd as HLOCAL) };
     if h == INVALID_HANDLE_VALUE {
         return Err(format!("the helper's pipe could not be made ({})", std::io::Error::last_os_error()));
     }

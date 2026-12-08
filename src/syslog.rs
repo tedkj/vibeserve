@@ -18,7 +18,8 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 /// The window keeps at most this much of one message (all its text fields together); the log
 /// file keeps it whole, up to `MAX_MESSAGE`.
 pub const WINDOW_MAX: usize = 8 * 1024;
-/// More than this many messages in one second are dropped (and counted).
+/// More than this many messages in one second are dropped (and counted). One sender gets at
+/// most half of it, so a single chatty or broken device cannot crowd out the rest (`Rate`).
 pub const MAX_RATE: u32 = 5_000;
 pub const MAX_CONNECTIONS: usize = 64;
 /// One address holds at most this many TCP connections (a device keeps one).
@@ -607,30 +608,45 @@ impl Framer {
 
 // ---------- the rate cap ----------
 
-/// At most `MAX_RATE` messages in each second (UDP and TCP together); the rest are counted.
+/// At most `MAX_RATE` messages in each second (UDP and TCP together), and at most half of that
+/// from any one sender; the rest are counted.
 pub struct Rate {
-    window: Mutex<(Instant, u32)>,
+    window: Mutex<Window>,
     pub dropped: AtomicU64,
     max: u32,
+    per_sender: u32,
+}
+
+/// One second's counts: all senders together, and each sender's own. A sender only gets an
+/// entry when one of its messages is taken, so there are never more entries than `max`.
+struct Window {
+    start: Instant,
+    total: u32,
+    per: std::collections::HashMap<std::net::IpAddr, u32>,
 }
 
 impl Rate {
+    /// A cap of `max` a second, each sender at most half of it (at least one).
     pub fn new(max: u32) -> Rate {
-        Rate { window: Mutex::new((Instant::now(), 0)), dropped: AtomicU64::new(0), max }
+        Rate { window: Mutex::new(Window { start: Instant::now(), total: 0, per: Default::default() }), dropped: AtomicU64::new(0), max, per_sender: (max / 2).max(1) }
     }
 
-    /// Whether one more message may go in now.
-    pub fn take(&self) -> bool {
+    /// Whether one more message from `from` may go in now.
+    pub fn take(&self, from: std::net::IpAddr) -> bool {
         let mut w = self.window.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if now.duration_since(w.0) >= Duration::from_secs(1) {
-            *w = (now, 0);
+        if now.duration_since(w.start) >= Duration::from_secs(1) {
+            w.start = now;
+            w.total = 0;
+            w.per.clear();
         }
-        if w.1 >= self.max {
+        let mine = w.per.get(&from).copied().unwrap_or(0);
+        if w.total >= self.max || mine >= self.per_sender {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        w.1 += 1;
+        w.total += 1;
+        *w.per.entry(from).or_insert(0) += 1;
         true
     }
 }
@@ -704,11 +720,14 @@ pub struct Tuning {
     pub per_peer: usize,
     /// A message must arrive whole within this of its first byte (IN-VibeServe-3).
     pub message_wait: Duration,
+    /// Whether a sender may be heard, as HTTP and TFTP ask it: `listen::on_lan` in the app
+    /// (tests: every peer is loopback, so they stand in another rule).
+    pub lan: fn(std::net::IpAddr) -> bool,
 }
 
 impl Default for Tuning {
     fn default() -> Tuning {
-        Tuning { idle: IDLE, max_rate: MAX_RATE, max_connections: MAX_CONNECTIONS, per_peer: PER_PEER, message_wait: MESSAGE_WAIT }
+        Tuning { idle: IDLE, max_rate: MAX_RATE, max_connections: MAX_CONNECTIONS, per_peer: PER_PEER, message_wait: MESSAGE_WAIT, lan: crate::listen::on_lan }
     }
 }
 
@@ -726,8 +745,8 @@ pub fn start(bind: &Bind, port: u16, udp: bool, tcp: bool, tuning: Tuning, sink:
         // Read from the socket: the controller's set of bound sockets keeps it (RL7-1).
         server.udp = Some(s.local_addr().map_err(|e| (false, BindError::Other(e.to_string())))?);
         let ready = Ready::new(&s, windows_sys::Win32::Networking::WinSock::FD_READ).map_err(|e| (false, BindError::Other(e.to_string())))?;
-        let (st, sk, rt) = (stop.clone(), sink.clone(), rate.clone());
-        let t = std::thread::Builder::new().name("syslog-udp".into()).stack_size(256 * 1024).spawn(move || udp_loop(s, ready, st, sk, rt)).map_err(|e| (false, BindError::Other(e.to_string())))?;
+        let (st, sk, rt, lan) = (stop.clone(), sink.clone(), rate.clone(), tuning.lan);
+        let t = std::thread::Builder::new().name("syslog-udp".into()).stack_size(256 * 1024).spawn(move || udp_loop(s, ready, st, sk, rt, lan)).map_err(|e| (false, BindError::Other(e.to_string())))?;
         server.threads.push(t);
     }
     if tcp {
@@ -755,7 +774,7 @@ fn add(sink: &dyn Sink, batch: &mut Vec<Message>, raws: &mut Vec<Vec<u8>>, m: Me
     }
 }
 
-fn udp_loop(sock: UdpSocket, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>, rate: Arc<Rate>) {
+fn udp_loop(sock: UdpSocket, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>, rate: Arc<Rate>, lan: fn(std::net::IpAddr) -> bool) {
     let mut buf = vec![0u8; 65_536];
     let mut batch: Vec<Message> = Vec::new();
     let mut raws: Vec<Vec<u8>> = Vec::new();
@@ -772,8 +791,11 @@ fn udp_loop(sock: UdpSocket, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>,
         }
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
-                if rate.take() {
-                    let m = Message::new(parse(&buf[..n]), crate::host::now_filetime(), crate::listen::unmap(from), false, false);
+                let from = crate::listen::unmap(from);
+                // A sender outside the local network is not heard, whatever the firewall let
+                // through, and it never uses up the rate the local devices share.
+                if lan(from.ip()) && rate.take(from.ip()) {
+                    let m = Message::new(parse(&buf[..n]), crate::host::now_filetime(), from, false, false);
                     add(sink.as_ref(), &mut batch, &mut raws, m, &buf[..n]);
                 }
                 if batch.len() >= 512 {
@@ -816,6 +838,11 @@ fn tcp_loop(l: TcpListener, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>, 
         }
         match l.accept() {
             Ok((s, from)) => {
+                // A peer outside the local network is closed at once, as HTTP does.
+                if !(tuning.lan)(crate::listen::unmap(from).ip()) {
+                    drop(s);
+                    continue;
+                }
                 if threads.len() >= tuning.max_connections {
                     stats.refused.fetch_add(1, Ordering::Relaxed);
                     let _ = s.shutdown(std::net::Shutdown::Both);
@@ -886,7 +913,7 @@ fn connection(mut s: TcpStream, from: SocketAddr, sink: &dyn Sink, rate: &Rate, 
                 stats.broken.fetch_add(1, Ordering::Relaxed);
                 let _ = s.shutdown(std::net::Shutdown::Both);
                 if let Some(Frame::Msg(m, _)) = f.end()
-                    && rate.take()
+                    && rate.take(from.ip())
                 {
                     let msg = Message::new(parse(&m), crate::host::now_filetime(), from, true, true);
                     let raws = if sink.keep_raw() { vec![m] } else { Vec::new() };
@@ -913,7 +940,7 @@ fn connection(mut s: TcpStream, from: SocketAddr, sink: &dyn Sink, rate: &Rate, 
         for fr in frames {
             match fr {
                 Frame::Msg(m, cut) => {
-                    if rate.take() {
+                    if rate.take(from.ip()) {
                         let msg = Message::new(parse(&m), crate::host::now_filetime(), from, true, cut);
                         add(sink, &mut batch, &mut raws, msg, &m);
                     }
@@ -933,7 +960,7 @@ fn connection(mut s: TcpStream, from: SocketAddr, sink: &dyn Sink, rate: &Rate, 
         }
     }
     if let Some(Frame::Msg(m, cut)) = f.end()
-        && rate.take()
+        && rate.take(from.ip())
     {
         let msg = Message::new(parse(&m), crate::host::now_filetime(), from, true, cut);
         let raws = if sink.keep_raw() { vec![m] } else { Vec::new() };
