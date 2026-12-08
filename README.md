@@ -31,16 +31,26 @@ server is in here to surprise a customer's network.
   the servers stop or the app closes. Say no and the servers still run; other devices may just be
   blocked. While no Private network is active (a Public network such as a cafe's Wi-Fi), the
   servers listen on this PC only, unless a firewall rule of your own lets their ports in. The app itself never
-  runs elevated.
+  runs elevated. The helper is this same program, VibeServe.exe, started again with
+  administrator rights. The Windows prompt shows its publisher. Check it before you agree.
 - Its settings live in `%APPDATA%\com.tedkj.vibeserve`. The daily syslog files, when you turn
   them on, go to `%LOCALAPPDATA%\com.tedkj.vibeserve\syslog` or a folder you pick.
+- **Uninstalling** removes the two exes, the licence files, the Start menu shortcut and the entry
+  in Installed apps. Your settings (`%APPDATA%\com.tedkj.vibeserve`), the syslog files
+  (`%LOCALAPPDATA%\com.tedkj.vibeserve`, or the folder you picked) and the root folder with
+  everything in it stay. So do firewall rules that the command line's `firewall allow` added
+  (group `VibeWare VibeServe`): start VibeServe once before you uninstall, and it offers to
+  remove them.
 
 ## What it connects to
 
 Nothing on its own: it listens for the devices that talk to it, on the addresses and ports you
 turn on. The one request it makes itself is About's "Check this install", when you press it: that
 fetches the signed release list from getvibeware.com to compare your copy with the published
-release. To check the installer's code signature, Windows itself may fetch certificates from
+release. The signature part of that check stays offline, so it does not ask whether the signing
+certificate was revoked. It compares each file with the signed release list instead. An old copy
+of that list can hide that a newer version exists. It cannot make a changed file pass. To check
+the installer's code signature, Windows itself may fetch certificates from
 Windows Update and Certum (who issued the certificate).
 
 ## From a script or an AI agent
@@ -187,7 +197,7 @@ does not serve files or receive logs: that stays the window's.
 
 Get the installer from [Releases](https://github.com/tedkj/vibeserve/releases) or
 [getvibeware.com](https://getvibeware.com). It installs for your user only, without admin rights.
-The installer, VibeServe.exe and its uninstaller are code signed by "Open Source Developer Ted
+The installer, VibeServe.exe, VibeServe-cli.exe and the uninstaller are code signed by "Open Source Developer Ted
 Kenneth Johansen" (right-click › Properties › Digital Signatures). Compare the installer's SHA-256
 with the one in `SHA256SUMS.txt` on the release page:
 
@@ -195,15 +205,26 @@ with the one in `SHA256SUMS.txt` on the release page:
 Get-FileHash .\VibeServe_0.2.2-preview_x64-setup.exe
 ```
 
+Builds are not reproducible yet. The hash and the signature show that your download is the
+published file. They do not show that it was built from this source.
+
 ## Building from source
 
-You need a current stable Rust toolchain on Windows (the MSVC target).
+You need Rust on Windows (the MSVC target). `rust-toolchain.toml` pins version 1.99.1, and
+rustup picks it up by itself.
 
 ```sh
 cargo build --release --locked
 ```
 
 The app is then at `target\release\vibeserve.exe`.
+
+The test suites are kept out of this repository. Comments in the code that name a file under
+`tests/` refer to them. Short codes in comments, such as RAB-3, and mentions of DECISIONS point to
+the author's own notes, which are not published. `cli_guard.rs` and `cli_core.rs` are the same
+files in every VibeWare app, byte for byte. Not every app uses every part of them. `cargo audit`
+reports 0 vulnerabilities and a handful of "unmaintained" notices for crates the UI toolkit
+(Slint) pulls in.
 
 ### Building the installer
 

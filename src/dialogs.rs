@@ -51,7 +51,11 @@ const FOS_PICKFOLDERS: u32 = 0x20;
 const FOS_FORCEFILESYSTEM: u32 = 0x40;
 const FOS_PATHMUSTEXIST: u32 = 0x800;
 
+/// The vtable of a COM interface. The caller passes a live interface pointer of the type `T`
+/// describes, and uses the table only while it still holds that interface.
 unsafe fn vtbl<T>(p: Raw) -> &'static T {
+    // SAFETY: a COM interface pointer points at its vtable pointer as the first field, and `T`
+    // is `repr(C)` in the interface's method order (the caller's promise above).
     unsafe { &**(p as *mut *const T) }
 }
 
@@ -159,6 +163,9 @@ pub fn save_as(owner: isize, default_name: String, done: SaveAnswer) {
         ofn.lpstrDefExt = ext.as_ptr();
         ofn.lpstrTitle = title.as_ptr();
         ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        // SAFETY: the struct's size is set; `file` is `nMaxFile` units long and NUL-terminated
+        // (the default name fills at most 1000 of its 1024), and the filter, extension and title
+        // buffers live until the call returns.
         if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
             return done(None);
         }
