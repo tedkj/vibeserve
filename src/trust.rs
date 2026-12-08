@@ -2,7 +2,8 @@
 //! SHA-256. Both block (they read the whole file): call them from the check's worker only.
 //!
 //! The signature is `WinVerifyTrust` with the generic Authenticode policy, no UI, no revocation
-//! check and URL retrieval from the cache only, so it never goes online; the signer's name is
+//! check and URL retrieval from the cache only, so it fetches nothing itself (Windows' own
+//! automatic root-certificate update is not switched off and may contact Windows Update); the signer's name is
 //! read from the verified chain (VibeBoot's `autostart/signer.rs`, cut down: the app's own files
 //! carry their signature, so no catalog lookup). The hash is BCrypt's SHA-256, no crate.
 //! The flags are set in `offline_verify`, which a unit test reads; tests/pe.rs pins by this file's
@@ -203,7 +204,8 @@ pub fn signature(path: &Path) -> Sig {
 }
 
 /// The verify's settings for `info`'s file, all made before WinVerifyTrust sees them (review
-/// RRAB-2): no UI, no revocation check, URLs from the cache only, so it never goes online. Pure,
+/// RRAB-2): no UI, no revocation check, URLs from the cache only, so it fetches nothing itself
+/// (Windows' automatic root-certificate update aside). Pure,
 /// so a unit test reads them; tests/pe.rs pins that `signature` hands this straight to the call.
 fn offline_verify(info: &mut windows_sys::Win32::Security::WinTrust::WINTRUST_FILE_INFO) -> windows_sys::Win32::Security::WinTrust::WINTRUST_DATA {
     use windows_sys::Win32::Security::WinTrust::*;
