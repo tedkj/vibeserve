@@ -7,7 +7,8 @@ The field engineer's server kit for firmware upgrades, config pushes and turn-up
 - **TFTP server** with the options devices ask for (block size, window size, timeout, transfer
   size), for firmware and configs.
 - **Syslog receiver** over UDP and TCP, reading RFC 5424, RFC 3164 and the vendors' variants, with
-  a filter, Pause and an optional daily log file.
+  a filter, Pause and an optional daily log file. It listens to the local network only and takes
+  at most 5,000 messages a second.
 - **HTTP folder server** for one folder: listings, downloads with resume, and uploads when you
   turn them on.
 

@@ -18,8 +18,9 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 /// The window keeps at most this much of one message (all its text fields together); the log
 /// file keeps it whole, up to `MAX_MESSAGE`.
 pub const WINDOW_MAX: usize = 8 * 1024;
-/// More than this many messages in one second are dropped (and counted). One sender gets at
-/// most half of it, so a single chatty or broken device cannot crowd out the rest (`Rate`).
+/// More than this many messages in one second are dropped (and counted). A sender alone in the
+/// second gets all of it but a tenth; with others heard, one sender gets at most half, so a
+/// single chatty or broken device cannot crowd out the rest (`Rate`).
 pub const MAX_RATE: u32 = 5_000;
 pub const MAX_CONNECTIONS: usize = 64;
 /// One address holds at most this many TCP connections (a device keeps one).
@@ -608,12 +609,17 @@ impl Framer {
 
 // ---------- the rate cap ----------
 
-/// At most `MAX_RATE` messages in each second (UDP and TCP together), and at most half of that
-/// from any one sender; the rest are counted.
+/// At most `MAX_RATE` messages in each second (UDP and TCP together); the rest are counted. A
+/// sender alone in the second may use all of it but a tenth, which stays free so a device that
+/// starts sending later in that second is still heard. Once a second sender is heard in the
+/// second, each sender gets at most half.
 pub struct Rate {
     window: Mutex<Window>,
     pub dropped: AtomicU64,
     max: u32,
+    /// A sender's most while it is the only one heard in the second.
+    alone: u32,
+    /// A sender's most once another sender has been heard in the second.
     per_sender: u32,
 }
 
@@ -626,9 +632,10 @@ struct Window {
 }
 
 impl Rate {
-    /// A cap of `max` a second, each sender at most half of it (at least one).
+    /// A cap of `max` a second: a lone sender at most all but a tenth of it, each of two or more
+    /// at most half of it (at least one).
     pub fn new(max: u32) -> Rate {
-        Rate { window: Mutex::new(Window { start: Instant::now(), total: 0, per: Default::default() }), dropped: AtomicU64::new(0), max, per_sender: (max / 2).max(1) }
+        Rate { window: Mutex::new(Window { start: Instant::now(), total: 0, per: Default::default() }), dropped: AtomicU64::new(0), max, alone: (max - max / 10).max(1), per_sender: (max / 2).max(1) }
     }
 
     /// Whether one more message from `from` may go in now.
@@ -641,7 +648,8 @@ impl Rate {
             w.per.clear();
         }
         let mine = w.per.get(&from).copied().unwrap_or(0);
-        if w.total >= self.max || mine >= self.per_sender {
+        let share = if w.per.keys().all(|k| *k == from) { self.alone } else { self.per_sender };
+        if w.total >= self.max || mine >= share {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
