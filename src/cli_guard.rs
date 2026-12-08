@@ -1170,7 +1170,8 @@ impl Protected {
     /// no path rule (they are meant to come from the app's own known folders, `host::paths()`):
     /// never pass a path read from a file or the window's settings here (a saved root on a share
     /// would be opened, a network contact); make it a `Checked` first and use `from_checked`. The
-    /// system folders are fetched unverified (`known_folder_unverified`) and judged by their text:
+    /// system folders are fetched unverified (`known_folder_unverified`; everyone's Startup from the
+    /// machine's settings, `system_folders`) and judged by their text:
     /// one that is not on a local drive of this PC is kept as text only and never opened.
     pub fn new(own: Vec<PathBuf>, elevated: bool) -> Protected {
         let (system, system_text) = if elevated { sort_system(system_folders(), &dos_units) } else { (Vec::new(), Vec::new()) };
@@ -1239,11 +1240,98 @@ impl Protected {
 }
 
 /// Windows, Program Files (64-bit, x86, and the folder 64-bit programs see), this user's and all
-/// users' Startup folder, as Windows names them (known folders, unverified: none read from the
-/// environment, which the caller sets).
+/// users' Startup folder. The first five as Windows names them (known folders, unverified);
+/// Windows and Program Files do not follow the environment (measured). All users' Startup comes
+/// from the machine's settings (`common_startup`), never from the environment: Windows' own answer
+/// follows the ProgramData and SystemDrive variables the process started with, which a program
+/// running as the user can set (in HKCU\Environment too, which an elevated process of the same
+/// account starts from), so it would protect a folder of that program's choosing instead of the
+/// real one. This user's Startup follows USERPROFILE the same way, but the user can move it in
+/// HKCU anyway and may write in it without elevation, so it stays Windows' answer.
 fn system_folders() -> Vec<PathBuf> {
-    use windows_sys::Win32::UI::Shell::{FOLDERID_CommonStartup, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_Startup, FOLDERID_Windows};
-    [FOLDERID_Windows, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_ProgramFilesX64, FOLDERID_Startup, FOLDERID_CommonStartup].iter().filter_map(known_folder_unverified).collect()
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_Startup, FOLDERID_Windows};
+    let mut out: Vec<PathBuf> = [FOLDERID_Windows, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_ProgramFilesX64, FOLDERID_Startup].iter().filter_map(known_folder_unverified).collect();
+    out.extend(common_startup());
+    out
+}
+
+/// The drive Windows runs from (`C:`), from `GetSystemWindowsDirectoryW`, never the environment.
+fn windows_drive() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut buf = [0u16; 260];
+    // SAFETY: a buffer of the length given; the answer is the length written, or the length
+    // needed when the buffer is too small (then more than the buffer, refused below).
+    let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let w = String::from_utf16(buf.get(..n)?).ok()?;
+    let b = w.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then(|| w[..2].to_string())
+}
+
+/// `setting` with each `%NAME%` replaced from `known` (name, value; any case), as a full path;
+/// None when it holds any other variable or a lone `%`, or is not a full path.
+fn expand_only(setting: &str, known: &[(&str, &str)]) -> Option<PathBuf> {
+    let parts: Vec<&str> = setting.trim().split('%').collect();
+    if parts.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i % 2 == 0 {
+            out.push_str(part);
+        } else {
+            out.push_str(known.iter().find(|(n, _)| part.eq_ignore_ascii_case(n))?.1);
+        }
+    }
+    Some(PathBuf::from(out)).filter(|p| p.is_absolute())
+}
+
+/// A text value in HKLM `key` as stored (REG_SZ or REG_EXPAND_SZ, nothing expanded: Windows would
+/// expand it from this process's environment); None when it is missing, of another kind or
+/// cannot be read. Only administrators write there.
+fn machine_text(key: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    let k: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    let mut buf = vec![0u16; 32 * 1024];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: NUL-ended key and value names, no type wanted back, and a buffer of the byte count
+    // given, which the call sets to the count it wrote.
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut bytes) };
+    if r != 0 {
+        return None;
+    }
+    let s = &buf[..(bytes as usize / 2).min(buf.len())];
+    String::from_utf16(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]).ok()
+}
+
+/// One of everyone's folders as the machine sets it: `value` in HKLM `key`, its variables put in
+/// from `known` only. Missing, not text, or holding any other variable: `default`.
+fn machine_folder(key: &str, value: &str, known: &[(&str, &str)], default: PathBuf) -> PathBuf {
+    machine_text(key, value).and_then(|s| expand_only(&s, known)).unwrap_or(default)
+}
+
+/// ProgramData, never from the environment (Windows' own answer, `FOLDERID_ProgramData`, follows
+/// the SystemDrive variable the process started with): the machine's setting (ProfileList's
+/// `ProgramData`, `%SystemDrive%\ProgramData`) with SystemDrive as the Windows folder's drive;
+/// else `<that drive>\ProgramData`.
+fn program_data() -> Option<PathBuf> {
+    let drive = windows_drive()?;
+    let default = PathBuf::from(format!(r"{drive}\ProgramData"));
+    Some(machine_folder(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList", "ProgramData", &[("SystemDrive", &drive)], default))
+}
+
+/// Everyone's Startup folder, never from the environment (Windows' own answer,
+/// `FOLDERID_CommonStartup`, follows the ProgramData variable the process started with): the
+/// machine's setting (User Shell Folders' `Common Startup`,
+/// `%ProgramData%\Microsoft\Windows\Start Menu\Programs\Startup`) with ProgramData from
+/// `program_data`; else that folder under it.
+fn common_startup() -> Option<PathBuf> {
+    let drive = windows_drive()?;
+    let pd = program_data()?;
+    let pd_text = pd.to_string_lossy().into_owned();
+    let default = pd.join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+    let known = [("ProgramData", pd_text.as_str()), ("ALLUSERSPROFILE", pd_text.as_str()), ("SystemDrive", drive.as_str())];
+    Some(machine_folder(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "Common Startup", &known, default))
 }
 
 /// Known folders' TEXT sorted by the path rule, nothing opened: a path on a drive letter whose
