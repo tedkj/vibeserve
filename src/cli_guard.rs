@@ -3540,7 +3540,7 @@ pub fn list_at(folder: &Held, cap: usize) -> Result<Listing, AtError> {
 
 /// list_at, asking stop between the pages Windows hands back (list_at_until).
 fn list_with(folder: &Held, cap: usize, stop: Option<&dyn Fn() -> bool>) -> Result<Listing, Halt<AtError>> {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, GetFileInformationByHandleEx};
+    use windows_sys::Win32::Storage::FileSystem::{FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, GetFileInformationByHandleEx};
     let h = &folder.0;
     // A cloud placeholder folder (passed through by `WalkRules::placeholder_folders`) is never
     // listed: its listing may not be on this disk.
@@ -3578,42 +3578,72 @@ fn list_with(folder: &Held, cap: usize, stop: Option<&dyn Fn() -> bool>) -> Resu
             }
         }
         first = false;
-        let base = buf.as_ptr() as *const u8;
-        let mut at = 0usize;
-        loop {
-            let (next, attributes, size, written, name_at, name_len, tag, id) = if extd {
-                // SAFETY: Windows filled whole entries from `base`; each says where the next is.
-                let e = unsafe { std::ptr::read_unaligned(base.add(at) as *const FILE_ID_EXTD_DIR_INFO) };
-                (e.NextEntryOffset as usize, e.FileAttributes, e.EndOfFile, e.LastWriteTime, std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName), e.FileNameLength as usize / 2, e.ReparsePointTag, e.FileId.Identifier)
-            } else {
-                // SAFETY: as above.
-                let e = unsafe { std::ptr::read_unaligned(base.add(at) as *const FILE_ID_BOTH_DIR_INFO) };
-                let mut id = [0u8; 16];
-                id[..8].copy_from_slice(&e.FileId.to_le_bytes());
-                (e.NextEntryOffset as usize, e.FileAttributes, e.EndOfFile, e.LastWriteTime, std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName), e.FileNameLength as usize / 2, e.EaSize, id)
-            };
-            // SAFETY: the entry's name, `name_len` units after its header, inside the buffer.
-            let name = unsafe { std::slice::from_raw_parts(base.add(at + name_at) as *const u16, name_len) };
-            if name != [DOT] && name != [DOT, DOT] {
-                if out.len() == cap {
-                    return Ok(Listing { entries: out, cut: true });
-                }
-                out.push(Entry {
-                    name: OsString::from_wide(name),
-                    attributes,
-                    tag: if attributes & REPARSE != 0 { tag } else { 0 },
-                    id,
-                    size: size.max(0) as u64,
-                    modified: filetime(written),
-                });
-            }
-            if next == 0 {
-                break;
-            }
-            at += next;
+        if read_page(&buf, extd, cap, &mut out).map_err(Halt::Refused)? {
+            return Ok(Listing { entries: out, cut: true });
         }
     }
     Ok(Listing { entries: out, cut: false })
+}
+
+/// One page of a listing (what one `GetFileInformationByHandleEx` call filled: FILE_ID_EXTD_DIR_INFO
+/// entries when `extd`, else FILE_ID_BOTH_DIR_INFO) added to `out`, `.` and `..` left out; true
+/// when `cap` entries were there before another (the listing is cut). Every entry is checked
+/// against the page before any of it is read, so a file system driver that writes a bad page
+/// never makes this read past it: the entry 8-byte aligned, its whole struct inside the page, its
+/// name inside the page, the next entry's offset 0 or at least a header further, and a name that
+/// is not empty. A breach is `Io` with ERROR_INVALID_DATA (13), never an empty or finished
+/// listing. Windows does not say how much of the page it filled, so the page's size is the bound.
+fn read_page(page: &[u64], extd: bool, cap: usize, out: &mut Vec<Entry>) -> Result<bool, AtError> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO};
+    let bad = || AtError::Io(std::io::Error::from_raw_os_error(13));
+    let size = page.len() * 8;
+    let (whole, header) = if extd {
+        (size_of::<FILE_ID_EXTD_DIR_INFO>(), std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName))
+    } else {
+        (size_of::<FILE_ID_BOTH_DIR_INFO>(), std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName))
+    };
+    let base = page.as_ptr() as *const u8;
+    let mut at = 0usize;
+    loop {
+        if !at.is_multiple_of(8) || at + whole > size {
+            return Err(bad());
+        }
+        let (next, attributes, bytes, written, name_bytes, tag, id) = if extd {
+            // SAFETY: `at..at + whole` lies inside the page (checked above); read_unaligned copies
+            // the plain struct out whatever its alignment.
+            let e = unsafe { std::ptr::read_unaligned(base.add(at) as *const FILE_ID_EXTD_DIR_INFO) };
+            (e.NextEntryOffset as usize, e.FileAttributes, e.EndOfFile, e.LastWriteTime, e.FileNameLength as usize, e.ReparsePointTag, e.FileId.Identifier)
+        } else {
+            // SAFETY: as above.
+            let e = unsafe { std::ptr::read_unaligned(base.add(at) as *const FILE_ID_BOTH_DIR_INFO) };
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&e.FileId.to_le_bytes());
+            (e.NextEntryOffset as usize, e.FileAttributes, e.EndOfFile, e.LastWriteTime, e.FileNameLength as usize, e.EaSize, id)
+        };
+        if at + header + name_bytes > size || name_bytes < 2 || (next != 0 && next < header) {
+            return Err(bad());
+        }
+        // SAFETY: the name's bytes lie inside the page (checked above) and start 2-byte aligned
+        // (`at` is a multiple of 8 in an 8-byte aligned page, the header's size is even).
+        let name = unsafe { std::slice::from_raw_parts(base.add(at + header) as *const u16, name_bytes / 2) };
+        if name != [DOT] && name != [DOT, DOT] {
+            if out.len() == cap {
+                return Ok(true);
+            }
+            out.push(Entry {
+                name: OsString::from_wide(name),
+                attributes,
+                tag: if attributes & REPARSE != 0 { tag } else { 0 },
+                id,
+                size: bytes.max(0) as u64,
+                modified: filetime(written),
+            });
+        }
+        if next == 0 {
+            return Ok(false);
+        }
+        at += next;
+    }
 }
 
 /// What `name` in the held folder is, opened as itself through the folder's handle (attribute
