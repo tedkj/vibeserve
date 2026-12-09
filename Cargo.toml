@@ -88,6 +88,11 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    # This app's own code uses these too (src/cli.rs, src/paths.rs); the vibeware-cli library lists its
+    # own, and the build merges the two lists.
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_NetworkManagement_NetManagement",
 ] }
 
 [build-dependencies]
