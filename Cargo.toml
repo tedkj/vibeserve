@@ -45,6 +45,10 @@ serde_json = "1"
 # About's install check: the release list's minisign signature (VibeFTP's updater uses the same
 # crate and key). No dependencies of its own.
 minisign-verify = "0.3"
+# The command line's shared plumbing (cli_core, cli_guard): one library for every VibeWare app.
+# A path while the library is unpublished; a pinned commit of its repository from the first
+# release that uses it.
+vibeware-cli = { path = "../vibeware-cli", default-features = false }
 # Gdi and Dwm: the window fitted into its monitor's work area at start.
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
@@ -84,12 +88,6 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
-    # The command line's shared files (src/cli_core.rs, cli_guard.rs): Windows' table of this
-    # logon session's connections (NetUseEnum, local, no packet), and files made and renamed
-    # inside a folder held open (NtCreateFile, NtSetInformationFile).
-    "Win32_NetworkManagement_NetManagement",
-    "Wdk_Foundation",
-    "Wdk_Storage_FileSystem",
 ] }
 
 [build-dependencies]

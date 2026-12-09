@@ -8,8 +8,9 @@
 pub mod activity;
 pub mod check;
 pub mod cli;
-pub mod cli_core;
-pub mod cli_guard;
+// The command line's shared plumbing is the vibeware-cli library, the same for every
+// VibeWare app; the module names are the ones these files had here.
+pub use vibeware_cli::{cli_core, cli_guard};
 pub mod controller;
 pub mod dialogs;
 pub mod export;
