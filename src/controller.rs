@@ -2281,8 +2281,15 @@ impl App {
             if save {
                 self.warn_log_folder(&folder);
             }
-            let inbox = self.inbox.clone();
-            *lock(&self.file) = Some(FileLog::start_after(folder, self.svc.tuning.file, Box::new(move |s| inbox.push(Msg::File(s))), before));
+            if self.read_only_own(&folder) {
+                // A read-only copy writes nothing into its own data folder (a write-protected
+                // stick, or a link there that leads elsewhere): another folder can still be picked.
+                *self.file_retired.borrow_mut() = before;
+                self.file_state(FileState::Failed("this portable copy's folder cannot be written, so pick another log folder".into()));
+            } else {
+                let inbox = self.inbox.clone();
+                *lock(&self.file) = Some(FileLog::start_after(folder, self.svc.tuning.file, Box::new(move |s| inbox.push(Msg::File(s))), before));
+            }
         } else {
             *self.file_retired.borrow_mut() = before;
             self.syslog.borrow_mut().file_state = FileState::Off;
@@ -2341,9 +2348,19 @@ impl App {
         }
     }
 
-    /// At start, in the app's own syslog folder only: daily files older than 30 days go.
+    /// Whether `folder` is inside a read-only portable copy's data folder, where nothing is
+    /// written.
+    fn read_only_own(&self, folder: &Path) -> bool {
+        matches!(&self.svc.mode, Mode::ReadOnly { dir } if folder.starts_with(dir.join(crate::portable::DATA)))
+    }
+
+    /// At start, in the app's own syslog folder only: daily files older than 30 days go (never in
+    /// a read-only copy's own folder).
     fn prune_logs(&self) {
         let folder = self.svc.paths.local_data.join("syslog");
+        if self.read_only_own(&folder) {
+            return;
+        }
         let c = crate::host::local_clock(crate::host::now_filetime());
         let today = crate::syslog::days_from_civil(c.year as i64, c.month as u32, c.day as u32);
         self.bg(move || {

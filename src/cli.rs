@@ -1622,9 +1622,13 @@ fn change_prefs<T>(s: &Services, change: impl FnOnce(&mut crate::Prefs) -> Resul
     let refused = |w: &'static str| Failure::refused("The window's settings file or its folder could not be written as a plain file of VibeServe's own on this PC, so nothing was written.", core::declared_state(&APP, w).unwrap_or("io"));
     let damaged = || Failure::refused("The window's settings file does not read as its settings, so nothing was written; the window rewrites it at its next save.", "damaged");
     // A portable copy whose window never saved: its VibeServe-data, the one folder above the
-    // settings folder, made first (the lock makes only the settings folder itself).
+    // settings folder, made first (the lock makes only the settings folder itself). A link at that
+    // name is refused here: the lock's folder check would go through it.
     if let Some(dir) = &s.portable {
         let _ = crate::portable::make_data_root(dir);
+        if crate::portable::data_root_is_link(dir) {
+            return Err(Failure::refused("VibeServe-data beside the exe leads elsewhere through a link, which the command line never follows, so nothing was written.", "link").with_path(&dir.join(crate::portable::DATA)));
+        }
     }
     let held = crate::store_lock::take(&s.paths.config, "prefs.json", crate::store_lock::COMPANION_WAIT).map_err(|e| match e {
         NotTaken::Unavailable(w) => refused(w),

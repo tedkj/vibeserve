@@ -167,9 +167,10 @@ pub fn portable_dir(exe: &Path) -> Option<PathBuf> {
 }
 
 /// The mode for an exe at `exe` (its final path). The window's only: it writes a probe file.
+/// A link at `VibeServe-data` makes the copy read-only: nothing is written through it.
 pub fn detect(exe: &Path) -> Mode {
     let Some(dir) = portable_dir(exe) else { return Mode::Installed };
-    if writable(&dir) { Mode::Portable { dir } } else { Mode::ReadOnly { dir } }
+    if writable(&dir) && !data_root_is_link(&dir) { Mode::Portable { dir } } else { Mode::ReadOnly { dir } }
 }
 
 /// The shared folder's name beside the exe, the root until one is picked.
@@ -215,12 +216,22 @@ pub fn resolve_root(kept: &str, exe_drive: Option<char>) -> Option<PathBuf> {
 /// Makes `<dir>\VibeServe-data`, the one folder above the data folders, right before the command
 /// line's first write into a portable copy that has never saved anything: the shared folder
 /// checks make the data folder and what is below it, but refuse a missing folder above it. Only
-/// that one folder (never the folders above it); one already there is fine. A link planted at the
-/// name is left alone here and judged by the checks that follow as they judge any folder above a
-/// data folder; from the data folder down they take no link at all.
+/// that one folder (never the folders above it); one already there is fine (`data_root_is_link`
+/// then says whether it may be used).
 pub fn make_data_root(dir: &Path) -> std::io::Result<()> {
     match std::fs::create_dir(dir.join(DATA)) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         r => r,
     }
+}
+
+/// Whether `<dir>\VibeServe-data` is a link (a junction or a symbolic link). The shared folder
+/// checks take no link from the data folder down, but this one sits above it, where they go
+/// through a junction to a local disk (a profile moved by one works): so the window and the
+/// command line refuse such a link themselves, or anyone holding the stick could send their
+/// writes into another folder.
+pub fn data_root_is_link(dir: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    std::fs::symlink_metadata(dir.join(DATA)).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
