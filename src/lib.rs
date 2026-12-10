@@ -23,6 +23,7 @@ pub mod launch;
 pub mod listen;
 pub mod logview;
 pub mod paths;
+pub mod portable;
 pub mod prefs;
 pub mod store_lock;
 pub mod syslog;
@@ -60,7 +61,9 @@ impl Default for ServerPrefs {
 pub struct Prefs {
     /// "dark" or "light" once the user has picked one; until then the system's choice.
     pub theme: Option<String>,
-    /// The root folder the user picked (None: the default, %USERPROFILE%\VibeServe).
+    /// The root folder the user picked (None: the default, %USERPROFILE%\VibeServe, or
+    /// VibeServe-shared beside a portable copy's exe). A portable copy keeps one on its own drive
+    /// as `?:\rest` (`portable::keep_root`).
     pub root: Option<String>,
     pub tftp: ServerPrefs,
     pub syslog: ServerPrefs,
@@ -68,7 +71,7 @@ pub struct Prefs {
     pub syslog_udp: bool,
     pub syslog_tcp: bool,
     pub log_to_file: bool,
-    /// The log folder the user picked (None: the app's own).
+    /// The log folder the user picked (None: the app's own), kept as the root is.
     pub log_folder: Option<String>,
     /// The tab on the right: 0 syslog, 1 TFTP log, 2 HTTP log.
     pub tab: u8,
@@ -117,8 +120,10 @@ impl Prefs {
         if !self.syslog_udp && !self.syslog_tcp {
             self.syslog_udp = true;
         }
-        // A relative path (edited by hand) would depend on how the app was started: none.
-        let blank = |s: &Option<String>| s.as_deref().is_none_or(|t| t.trim().is_empty() || t.chars().any(|c| c.is_control()) || !std::path::Path::new(t.trim()).is_absolute());
+        // A relative path (edited by hand) would depend on how the app was started: none. A
+        // portable copy's `?:\rest` (a folder on its own drive) is kept: it names a drive.
+        let absolute = |t: &str| std::path::Path::new(t).is_absolute() || t.strip_prefix(portable::SAME_DRIVE).is_some_and(|r| !r.is_empty());
+        let blank = |s: &Option<String>| s.as_deref().is_none_or(|t| t.trim().is_empty() || t.chars().any(|c| c.is_control()) || !absolute(t.trim()));
         if blank(&self.root) {
             self.root = None;
         }

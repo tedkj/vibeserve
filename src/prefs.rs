@@ -47,6 +47,9 @@ pub struct Store<T> {
     stopped: Arc<AtomicBool>,
     /// How many writes landed (the prefs writer writes once per burst of changes).
     written: Arc<AtomicUsize>,
+    /// Never written (a portable copy whose folder cannot be written): the saved file is read,
+    /// the changes live in memory and are lost at exit; no lock is taken, nothing moved aside.
+    memory_only: bool,
 }
 
 /// The window's words for a read-only file planted at the settings' lock name (the family's
@@ -69,6 +72,7 @@ impl<T> Clone for Store<T> {
             not_ours_told: self.not_ours_told.clone(),
             stopped: self.stopped.clone(),
             written: self.written.clone(),
+            memory_only: self.memory_only,
         }
     }
 }
@@ -149,7 +153,18 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'sta
             not_ours_told: Default::default(),
             stopped: Default::default(),
             written: Default::default(),
+            memory_only: false,
         }
+    }
+
+    /// A store that reads `path` but never writes anything (a portable copy on a write-protected
+    /// stick): the window's changes live in memory and are lost at exit.
+    pub fn memory_only(path: PathBuf) -> Store<T> {
+        Store { memory_only: true, ..Store::new(path) }
+    }
+
+    pub fn is_memory_only(&self) -> bool {
+        self.memory_only
     }
 
     /// This store's writes take the file's lock (`store_lock::for_window`): a file the command
@@ -281,6 +296,22 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'sta
         let n = lock(&self.changes).len();
         if n == 0 {
             return;
+        }
+        if self.memory_only {
+            let todo: Vec<Change<T>> = lock(&self.changes).drain(..n).collect();
+            let mut own = lock(&self.own);
+            for f in &todo {
+                f(&mut own);
+            }
+            return;
+        }
+        // A portable copy's first write: the one folder above the data folder may not be there
+        // yet, and the lock's folder check makes only the data folder itself. Made here alone
+        // (never the folders above it); the profile's is always there.
+        if self.locked
+            && let Some(up) = self.path.parent().and_then(Path::parent)
+        {
+            let _ = std::fs::create_dir(up);
         }
         let _held = if self.locked {
             match crate::store_lock::for_window(&self.path) {

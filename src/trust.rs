@@ -33,11 +33,11 @@ pub fn inspect_from(started: Option<(u32, u64)>, exe: &Path, installed: bool) ->
     Local { files, portable: !installed, replaced: replaced(started, before, after) }
 }
 
-/// The exe's path as Windows started it: the app has no portable mode, so no
-/// `portable::final_path`. Windows keeps the name a process was started by even when its file
-/// is renamed, so after an update this names the new exe, not the running one.
+/// The exe's path, final (a junction or subst on the way resolved), as portable mode takes it.
+/// Windows keeps the name a process was started by even when its file is renamed, so after an
+/// update this names the new exe, not the running one.
 pub fn own_exe() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default()
+    crate::portable::final_path(&std::env::current_exe().unwrap_or_default())
 }
 
 /// A file's identity: its volume's serial number and its file index. It stays with the file

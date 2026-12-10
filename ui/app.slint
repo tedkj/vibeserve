@@ -6,7 +6,7 @@ import { Brand, AboutDialog, CheckRow } from "brand.slint";
 import { CardView, AddrLine, TransferRow, LogRow, SyslogRow, SyslogDetail, FirewallView, ConsentView } from "types.slint";
 import { ServerCard } from "cards.slint";
 import { SyslogPane, LogPane } from "tables.slint";
-import { FirewallChip, ConsentDialog } from "topbar.slint";
+import { FirewallChip, ConsentDialog, Badge } from "topbar.slint";
 
 export struct ToastItem {
     id: int,
@@ -29,6 +29,9 @@ export component AppWindow inherits Window {
 
     in property <string> version;
     in property <string> status-left;
+    // A portable copy: the chip in the bar and its tip (where the settings are kept).
+    in property <bool> portable;
+    in property <string> portable-tip;
     in property <string> status-right;
     in property <bool> status-warn;
     in property <[ToastItem]> toasts;
@@ -193,6 +196,10 @@ export component AppWindow inherits Window {
                     }
                 }
                 Rectangle { horizontal-stretch: 0.0001; min-width: 8px; }
+                if root.portable: VerticalLayout {
+                    alignment: center;
+                    Badge { text: "Portable"; tooltip: root.portable-tip; }
+                }
                 VerticalLayout {
                     alignment: center;
                     FirewallChip {

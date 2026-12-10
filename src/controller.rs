@@ -19,6 +19,7 @@ use crate::host::Paths;
 use crate::listen::{Bind, BindError, LocalAddr, Owner as PortOwner};
 use crate::logview::{Change as ViewChange, Filter, Store as SyslogStore};
 use crate::paths::{Root, Share};
+use crate::portable::Mode;
 use crate::prefs::{Change, Store};
 use crate::syslog::{FileLimits, FileLog, FileState, Message};
 use crate::{AddrLine, AppWindow, CardView, CheckDot, CheckRow, ConsentView, FirewallView, LogRow, Prefs, SyslogDetail, SyslogRow, Theme, ToastItem, ToastKind, TransferRow};
@@ -131,7 +132,15 @@ pub struct Services {
     pub fetch: Fetcher<str, Fetched>,
     /// What the check holds the list to: the app, its version, the list's key, the code signer.
     pub release: Release,
+    /// Installed or portable (`portable::detect`, decided once in `main`).
+    pub mode: Mode,
+    /// A portable copy's drive letter: a root or log folder on it is kept as `?:\rest`
+    /// (`portable::keep_root`). None for an installed copy, which keeps folders as typed.
+    pub drive: Option<char>,
 }
+
+/// What a portable copy leaves on the PC anyway, said in its chip's tip.
+pub const PORTABLE_TRACE: &str = "Nothing goes to this PC's profile or registry but the firewall rules the servers ask for while they run (removed when they stop), and Windows still records that a program ran (Prefetch, recent-programs lists).";
 
 /// A blocking call the check's worker makes.
 pub type Fetcher<A, R> = Arc<dyn Fn(&A) -> R + Send + Sync>;
@@ -139,7 +148,7 @@ pub type Fetcher<A, R> = Arc<dyn Fn(&A) -> R + Send + Sync>;
 impl Services {
     /// The real services. `fetch` is the release-list fetcher: `main` hands in the exe's
     /// `net::fetch_release_list`, and is the only place that names it.
-    pub fn system(paths: Paths, fetch: Fetcher<str, Fetched>) -> Services {
+    pub fn system(paths: Paths, fetch: Fetcher<str, Fetched>, mode: Mode, drive: Option<char>) -> Services {
         // The exe's identity as this process started from it, taken now, before an install
         // could replace it, and handed to every check.
         let started = crate::trust::exe_identity();
@@ -173,6 +182,8 @@ impl Services {
             inspect: Arc::new(move |installed: &bool| crate::trust::inspect_from(started, &crate::trust::own_exe(), *installed)),
             fetch,
             release: Release::this(),
+            mode,
+            drive,
         }
     }
 }
@@ -747,11 +758,13 @@ impl App {
                 Slot { on: false, port_text: sp.port.to_string(), port: Some(sp.port), bind_key: sp.bind.clone(), writes: false, udp: prefs.syslog_udp, tcp: prefs.syslog_tcp, epoch: 0, phase: Phase::Off }
             })
             .collect();
-        let (root_path, is_default) = match &prefs.root {
-            Some(r) => (PathBuf::from(r), false),
+        // A portable copy's `?:\rest` is on its drive of today; an installed copy takes no such
+        // folder (the default instead).
+        let (root_path, is_default) = match prefs.root.as_deref().and_then(|r| crate::portable::resolve_root(r, svc.drive)) {
+            Some(r) => (r, false),
             None => (svc.paths.default_root.clone(), true),
         };
-        let log_folder = prefs.log_folder.as_ref().map(PathBuf::from);
+        let log_folder = prefs.log_folder.as_deref().and_then(|r| crate::portable::resolve_root(r, svc.drive));
         let log_to_file = prefs.log_to_file;
         let inbox = Arc::new(Inbox { q: Mutex::new(Vec::new()), armed: AtomicBool::new(false) });
         let app = Rc::new(App {
@@ -812,9 +825,19 @@ impl App {
         ui.set_toasts(ModelRc::from(app.toasts.clone()));
         ui.set_check_rows(ModelRc::from(app.check_rows.clone()));
         app.show_rows(&Rows::idle());
-        // About's version line. VibeServe has no portable mode: it is always installed.
+        // About's version line: installed for you, or portable.
         let bits = if cfg!(target_pointer_width = "64") { "64-bit" } else { "32-bit" };
-        ui.set_about_line(s(format!("version {} · {bits} · installed for you", crate::VERSION)));
+        let how = if app.svc.mode.portable() { "portable" } else { "installed for you" };
+        ui.set_about_line(s(format!("version {} · {bits} · {how}", crate::VERSION)));
+        // A portable copy says so: the chip in the bar, its tip (where the settings are, and what
+        // stays on the PC anyway), and a toast when its folder cannot be written.
+        ui.set_portable(app.svc.mode.portable());
+        let data = |d: &Path| crate::text::clean_path(&d.join(crate::portable::DATA));
+        match &app.svc.mode {
+            Mode::Installed => {}
+            Mode::Portable { dir } => ui.set_portable_tip(s(format!("Settings and syslog files are kept in {}. {PORTABLE_TRACE}", data(dir)))),
+            Mode::ReadOnly { dir } => ui.set_portable_tip(s(format!("{} cannot be written: settings are kept until VibeServe closes. {PORTABLE_TRACE}", data(dir)))),
+        }
         ui.set_syslog_rows(ModelRc::from(app.syslog.borrow().model.clone()));
         ui.set_tftp_log(ModelRc::from(app.logs[0].clone()));
         ui.set_http_log(ModelRc::from(app.logs[1].clone()));
@@ -832,8 +855,13 @@ impl App {
         ui.set_tab(prefs.tab as i32);
         ui.set_root_text(s(crate::text::clean_path(&app.root.borrow().path)));
         app.wire(ui);
+        if matches!(app.svc.mode, Mode::ReadOnly { .. }) {
+            app.toast("Portable, read-only: settings will not be kept.", ToastKind::Info, None);
+        }
         if app.store.broken() {
-            app.toast("prefs.json could not be read: the settings are back to their defaults, and the old file will be kept as prefs.json.broken.", ToastKind::Error, None);
+            // A memory-only store never moves the file aside.
+            let aside = if app.store.is_memory_only() { "" } else { ", and the old file will be kept as prefs.json.broken" };
+            app.toast(&format!("prefs.json could not be read: the settings are back to their defaults{aside}."), ToastKind::Error, None);
         }
         // What can be learned without asking: the adapters, the firewall, old log files.
         app.read_adapters();
@@ -1170,8 +1198,8 @@ impl App {
         self.st.borrow_mut().check_rx = Some(rx);
         ui.set_checking(true);
         let (inspect, fetch, release) = (self.svc.inspect.clone(), self.svc.fetch.clone(), self.svc.release.clone());
-        // VibeServe has no portable mode: it is always installed, so the uninstaller is checked too.
-        let installed = true;
+        // An installed copy has its uninstaller checked too; a portable one its exe alone.
+        let installed = !self.svc.mode.portable();
         std::thread::spawn(move || {
             let local = inspect(&installed);
             // The exe updated or replaced under this one while it ran: nothing to compare.
@@ -1629,7 +1657,7 @@ impl App {
         if !changed {
             return;
         }
-        let saved = if is_default { Some(None) } else { path.to_str().map(|p| Some(p.to_string())) };
+        let saved = if is_default { Some(None) } else { path.to_str().map(|p| Some(crate::portable::keep_root(p, self.svc.drive))) };
         match saved {
             Some(v) => self.save_prefs(move |p| p.root = v.clone()),
             None => self.toast("This folder's name cannot be remembered (it is not valid Unicode): it is used now, and the default next time.", ToastKind::Info, None),
@@ -2265,9 +2293,11 @@ impl App {
         self.refresh();
     }
 
-    /// A log folder off the fixed local drives (a share, a stick) is said plainly.
+    /// A log folder off the fixed local drives (a share, a stick) is said plainly; a portable
+    /// copy's own folder (beside its exe, its default) is not: the person carries it.
     fn warn_log_folder(&self, folder: &Path) {
-        if !crate::dialogs::local_fixed(folder) {
+        let own = self.svc.mode.dir().is_some_and(|d| folder.starts_with(d));
+        if !own && !crate::dialogs::local_fixed(folder) {
             self.toast(&format!("The log folder {} is not on a fixed local drive: syslog messages can carry passwords and configurations, and anyone who can open that folder can read them.", crate::text::clean_path(folder)), ToastKind::Info, None);
         }
     }
@@ -2276,7 +2306,7 @@ impl App {
         self.warn_log_folder(&p);
         let default = p == self.svc.paths.local_data.join("syslog");
         self.syslog.borrow_mut().folder = if default { None } else { Some(p.clone()) };
-        let v = if default { Some(None) } else { p.to_str().map(|t| Some(t.to_string())) };
+        let v = if default { Some(None) } else { p.to_str().map(|t| Some(crate::portable::keep_root(t, self.svc.drive))) };
         if let Some(v) = v {
             self.save_prefs(move |pr| pr.log_folder = v.clone());
         }
@@ -2663,7 +2693,8 @@ impl App {
         if !fw.is_empty() {
             parts.push(fw);
         }
-        ui.set_status_left(s(parts.join(" · ")));
+        let left = parts.join(" · ");
+        ui.set_status_left(s(if self.svc.mode.portable() { format!("Portable · {left}") } else { left }));
         ui.set_status_warn(warn);
         // Right: transfers, messages, what was dropped.
         let mut right = Vec::new();

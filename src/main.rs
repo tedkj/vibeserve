@@ -51,19 +51,33 @@ fn main() -> Result<(), slint::PlatformError> {
         vibeserve::launch::Start::Dropped(note) => Some(note),
         vibeserve::launch::Start::Refused => std::process::exit(2),
     };
+    // Portable or installed, decided once, before any prefs are read, from the exe's final path
+    // (a junction or a subst drive resolved): a file named `portable` beside it, or a removable
+    // disk (portable.rs). Portable: the settings and syslog files beside the exe, the default root
+    // too (VibeServe-shared); a folder that cannot be written keeps the settings in memory, never
+    // in the profile.
+    let exe = std::env::current_exe().map(|e| vibeserve::portable::final_path(&e)).unwrap_or_default();
     #[allow(unused_mut)]
-    let mut paths = vibeserve::host::paths();
+    let mut mode = vibeserve::portable::detect(&exe);
+    #[allow(unused_mut)]
+    let mut paths = match mode.dir() {
+        Some(dir) => vibeserve::portable::paths(dir, vibeserve::host::paths()),
+        None => vibeserve::host::paths(),
+    };
     // Live checks and measurements only: the app's folders (and the default root) in a place of
-    // the developer's choosing, so nothing touches the real profile. Never in a shipped build.
+    // the developer's choosing, so nothing touches the real profile. Never in a shipped build. It
+    // wins over portable mode.
     #[cfg(feature = "dev-hooks")]
     if let Some(home) = std::env::var_os("VIBESERVE_DEV_HOME").map(std::path::PathBuf::from) {
         paths = vibeserve::host::Paths { config: home.join("config"), local_data: home.join("local"), default_root: home.join("root"), profile: home.clone(), others: Vec::new() };
+        mode = vibeserve::portable::Mode::Installed;
     }
     // The probe hands back the value it was asked about, and `main` goes on with that one only: the
     // old binding is gone (`dev_probe`).
     #[cfg(feature = "dev-hooks")]
     let paths = dev_probe(paths);
-    let prefs = vibeserve::prefs::Store::new(paths.config.join("prefs.json")).locked();
+    let file = paths.config.join("prefs.json");
+    let prefs = if matches!(mode, vibeserve::portable::Mode::ReadOnly { .. }) { vibeserve::prefs::Store::memory_only(file) } else { vibeserve::prefs::Store::new(file).locked() };
     let ui = vibeserve::window(prefs.clone())?;
     // The one place that names the real release-list fetcher (tests/pe.rs checks it): every test
     // hands the controller a fake, so no test goes online. This exe's unit-test build has no
@@ -72,8 +86,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let fetch = std::sync::Arc::new(net::fetch_release_list);
     #[cfg(test)]
     let fetch = std::sync::Arc::new(|_: &str| vibeserve::check::Fetched::Failed("a test build has no fetcher".into()));
+    let drive = if mode.portable() { vibeserve::portable::drive_of(&exe) } else { None };
     #[allow(unused_mut)]
-    let mut svc = vibeserve::controller::Services::system(paths, fetch);
+    let mut svc = vibeserve::controller::Services::system(paths, fetch, mode, drive);
     // Measurements: servers on at start ("tftp,syslog,http"), as the dev's prefs place them.
     #[cfg(feature = "dev-hooks")]
     if let Ok(list) = std::env::var("VIBESERVE_DEV_START") {

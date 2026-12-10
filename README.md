@@ -37,12 +37,25 @@ server is in here to surprise a customer's network.
   Windows prompt.
 - Its settings live in `%APPDATA%\com.tedkj.vibeserve`. The daily syslog files, when you turn
   them on, go to `%LOCALAPPDATA%\com.tedkj.vibeserve\syslog` or a folder you pick.
+- **Portable:** run from a USB stick (or with a file named `portable` next to the exe) it keeps
+  its settings and syslog files in `VibeServe-data` beside the exe instead, and its root folder,
+  unless you pick another, is `VibeServe-shared` beside the exe (outside `VibeServe-data`, so the
+  settings are never served). A root or log folder on the stick itself is remembered without its
+  drive letter, so it still works when the stick gets another letter on the next PC. It writes
+  nothing to the PC's profile or registry. What stays on the PC: the firewall rules the servers
+  ask for, while they run (a rule left by a crash is offered for removal the next time VibeServe
+  runs on that PC, so one left on a PC the stick never comes back to stays there), and what
+  Windows records of every program run (Prefetch, recent-programs lists). The command line's
+  `firewall allow` refuses a VibeServe.exe on a stick: a lasting rule for a path on a stick would
+  also let in any other program put there later. On a stick that cannot be written, the settings
+  it finds there are used and changes last until VibeServe closes.
 - **Uninstalling** removes the two exes, the licence files, the Start menu shortcut and the entry
   in Installed apps. Your settings (`%APPDATA%\com.tedkj.vibeserve`), the syslog files
   (`%LOCALAPPDATA%\com.tedkj.vibeserve`, or the folder you picked) and the root folder with
   everything in it stay. So do firewall rules that the command line's `firewall allow` added
   (group `VibeWare VibeServe`): start VibeServe once before you uninstall, and it offers to
-  remove them.
+  remove them. A `VibeServe-data` folder beside the exe stays too, and the uninstaller says where
+  it is. Delete those folders if you want them gone.
 
 ## What it connects to
 
@@ -210,6 +223,11 @@ Get-FileHash .\VibeServe_0.2.4_x64-setup.exe
 Builds are not reproducible yet. The hash and the signature show that your download is the
 published file. They do not show that it was built from this source.
 
+There is a portable copy too, `VibeServe_<version>_x64-portable.zip`, on the same release page:
+the same two signed exes with a file named `portable` beside them, and no installer. Unzip it
+anywhere and start `VibeServe.exe`; it keeps what it saves in `VibeServe-data` next to the exe.
+Its SHA-256 is in `SHA256SUMS.txt` as well.
+
 ## Building from source
 
 You need Rust on Windows (the MSVC target). `rust-toolchain.toml` pins version 1.99.1, and
@@ -231,7 +249,8 @@ for crates the UI toolkit (Slint) pulls in.
 ### Building the installer
 
 `installer\build.ps1` builds the app and its installer,
-`target\release\bundle\VibeServe_<version>_x64-setup.exe`. It needs the official NSIS 3.13:
+`target\release\bundle\VibeServe_<version>_x64-setup.exe`, and the portable zip beside it. It
+needs the official NSIS 3.13:
 download `nsis-3.13.zip` from SourceForge (SHA-256
 `ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8`) and unpack it to
 `_tools\nsis-3.13` in the folder that holds this repository (`..\_tools\nsis-3.13`). The script

@@ -1,8 +1,38 @@
-// The top bar's parts that are VibeServe's own: the root folder field and the firewall state;
-// and the consent before the firewall's UAC prompt.
+// The top bar's parts that are VibeServe's own: the root folder field, the Portable chip and the
+// firewall state; and the consent before the firewall's UAC prompt.
 
-import { Theme, Type, Icons, Icon, TipArea, Dialog, Button, ButtonKind, Checkbox } from "@vibeware";
+import { Theme, Type, Icons, Icon, TipArea, Dialog, Button, ButtonKind, Checkbox, Chamfer } from "@vibeware";
 import { FirewallView, ConsentView } from "types.slint";
+
+// "Portable": the copy runs from a stick, settings beside the exe (VibeRepos').
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <string> tooltip;
+    height: 22px;
+    width: lay.preferred-width;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    accessible-description: root.tooltip;
+    Chamfer {
+        width: 100%;
+        height: 100%;
+        stroke: Theme.line-strong;
+        cut: 5px;
+    }
+    lay := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            font-family: Type.mono;
+            font-size: Type.small;
+            color: Theme.ink-2;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    TipArea { tooltip: root.tooltip; }
+}
 
 // The firewall's state: a coloured square and words; when there is something to do (allow
 // again), it is a button.

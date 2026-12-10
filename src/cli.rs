@@ -323,8 +323,18 @@ impl System for Windows {
 /// What the commands use from the outside world: the real ones in `main`, fakes in the tests.
 pub struct Services {
     /// The app's own folders (`folders`): prefs.json in `config`, the syslog files in
-    /// `local_data\syslog` unless the person picked a folder; nothing is written into any.
+    /// `local_data\syslog` unless the person picked a folder. Only `settings set` writes, and only
+    /// prefs.json.
     pub paths: crate::host::Paths,
+    /// The other copy's folders (an installed copy's beside the exe, a portable copy's in the
+    /// profile): never written into, protected as the own ones are.
+    pub also: Vec<PathBuf>,
+    /// A portable copy's exe folder: its VibeServe-data is made right before the first write
+    /// (`portable::make_data_root`).
+    pub portable: Option<PathBuf>,
+    /// A portable copy's drive letter: a root or log folder on it is kept as `?:\rest`
+    /// (`portable::keep_root`), as the window keeps it. None for an installed copy.
+    pub drive: Option<char>,
     /// The window's exe, VibeServe.exe beside this one (None: not there): its processes and its
     /// firewall rules are the window's.
     pub window_exe: Option<PathBuf>,
@@ -361,10 +371,13 @@ pub struct Services {
 
 impl Services {
     /// The real services: Windows' tables, these folders, the window's exe beside this one.
-    pub fn system(paths: crate::host::Paths) -> Services {
+    pub fn system(home: Home) -> Services {
         let elevated = guard::elevation();
         Services {
-            paths,
+            paths: home.paths,
+            also: home.also,
+            portable: home.portable,
+            drive: home.drive,
             window_exe: window_exe(),
             sys: Box::new(Windows),
             write: Box::new(guard::write_output),
@@ -413,16 +426,46 @@ impl Places for Saved<'_> {
 /// The app's own folders, as the window has them (`host::paths_unverified`: named without Windows
 /// checking them, so a profile redirected to a share is never contacted to find them; their text
 /// is judged where they are used, `protected_folders`, `cli_guard::on_this_pc`), or a dev home's in a
-/// dev-hooks build with VIBESERVE_DEV_HOME set, exactly as the window's `main` takes it.
-pub fn folders() -> crate::host::Paths {
+/// dev-hooks build with VIBESERVE_DEV_HOME set, exactly as the window's `main` takes it. A
+/// portable copy (a file named `portable` beside the exe, or a removable disk: decided as the
+/// window decides it, but without its probe file, so nothing is written to decide) has its folders
+/// beside the exe; the other place is carried along, never written into.
+pub fn folders() -> Home {
+    let on_pc = crate::host::paths_unverified();
+    let exe = crate::host::own_exe().map(|e| crate::portable::final_path(&e)).unwrap_or_default();
     #[allow(unused_mut)]
-    let mut p = crate::host::paths_unverified();
-    // Live checks only: a dev home stands in for the profile's folders. Never in a shipped build.
+    let mut home = match crate::portable::portable_dir(&exe) {
+        Some(dir) => {
+            let also = vec![on_pc.config.clone(), on_pc.local_data.clone(), on_pc.default_root.clone()];
+            Home { paths: crate::portable::paths(&dir, on_pc), also, drive: crate::portable::drive_of(&exe), portable: Some(dir) }
+        }
+        None => {
+            let also = match exe.parent() {
+                Some(dir) => {
+                    let p = crate::portable::paths(dir, on_pc.clone());
+                    vec![p.config, p.local_data, p.default_root]
+                }
+                None => Vec::new(),
+            };
+            Home { paths: on_pc, also, drive: None, portable: None }
+        }
+    };
+    // Live checks only: a dev home stands in for the profile's folders, and wins over portable
+    // mode. Never in a shipped build.
     #[cfg(feature = "dev-hooks")]
-    if let Some(home) = std::env::var_os("VIBESERVE_DEV_HOME").map(PathBuf::from) {
-        p = crate::host::Paths { config: home.join("config"), local_data: home.join("local"), default_root: home.join("root"), profile: home.clone(), others: Vec::new() };
+    if let Some(dev) = std::env::var_os("VIBESERVE_DEV_HOME").map(PathBuf::from) {
+        home = Home { paths: crate::host::Paths { config: dev.join("config"), local_data: dev.join("local"), default_root: dev.join("root"), profile: dev.clone(), others: Vec::new() }, also: Vec::new(), drive: None, portable: None };
     }
-    p
+    home
+}
+
+/// The folders `folders` found: the own ones, the other place's, and a portable copy's exe
+/// folder and drive letter.
+pub struct Home {
+    pub paths: crate::host::Paths,
+    pub also: Vec<PathBuf>,
+    pub portable: Option<PathBuf>,
+    pub drive: Option<char>,
 }
 
 /// The window's exe: VibeServe.exe in this exe's own folder, when it is a file there.
@@ -877,7 +920,7 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
     let (own, by_text) = protected_folders(s, needs_served(args));
     // Every command but help and version reads the window's settings and its folders: none of
     // them is opened while one of VibeServe's own folders is not on this PC.
-    let own_off_pc = !own_folders(s).iter().all(|p| guard::on_this_pc(p));
+    let own_off_pc = !mine(s).iter().all(|p| guard::on_this_pc(p));
     let world = core::World { places: s, probe: &*s.probe, write, protected: Protected::from_checked(&own, s.protect_system), elevated: s.elevated, cwd: s.cwd.clone() };
     // An own folder off this PC, or a saved folder the path rule refuses, is never opened: an
     // output under its text is refused by that text alone, before any work (core's rule).
@@ -993,8 +1036,24 @@ fn served_folders(p: &crate::Prefs, s: &Services) -> (Vec<Checked>, Vec<PathBuf>
 
 /// VibeServe's own folders: its settings, its local data (the syslog files by default) and the
 /// default root.
-fn own_folders(s: &Services) -> [PathBuf; 3] {
+fn mine(s: &Services) -> [PathBuf; 3] {
     [s.paths.config.clone(), s.paths.local_data.clone(), s.paths.default_root.clone()]
+}
+
+/// The folders no output goes into: VibeServe's own and the other place's (`also`). Only the
+/// own ones decide whether the settings are read (one of the other place's kept on a server
+/// stops nothing).
+fn own_folders(s: &Services) -> Vec<PathBuf> {
+    mine(s).into_iter().chain(s.also.iter().cloned()).collect()
+}
+
+/// A saved root or log folder as a path: a portable copy's `?:\rest` on its drive of today; an
+/// installed copy takes no such folder (the default instead), as the window resolves them.
+fn resolved(mut p: crate::Prefs, s: &Services) -> crate::Prefs {
+    let at = |t: Option<String>| t.and_then(|t| crate::portable::resolve_root(&t, s.drive)).map(|p| p.to_string_lossy().into_owned());
+    p.root = at(p.root);
+    p.log_folder = at(p.log_folder);
+    p
 }
 
 // ---------- the window's settings, read only ----------
@@ -1008,7 +1067,7 @@ fn read_prefs(s: &Services) -> (crate::Prefs, &'static str) {
     let Ok(c) = guard::check_path(&path, &s.cwd, s) else { return (crate::Prefs::default(), "unreadable") };
     match guard::read_capped(&c, PREFS_CAP) {
         Ok(b) => match serde_json::from_slice::<crate::Prefs>(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)) {
-            Ok(p) => (p.sanitized(), "read"),
+            Ok(p) => (resolved(p.sanitized(), s), "read"),
             Err(_) => (crate::Prefs::default(), "damaged"),
         },
         Err(guard::ReadRefusal::Missing) => (crate::Prefs::default(), "missing"),
@@ -1562,6 +1621,11 @@ fn change_prefs<T>(s: &Services, change: impl FnOnce(&mut crate::Prefs) -> Resul
     use crate::store_lock::NotTaken;
     let refused = |w: &'static str| Failure::refused("The window's settings file or its folder could not be written as a plain file of VibeServe's own on this PC, so nothing was written.", core::declared_state(&APP, w).unwrap_or("io"));
     let damaged = || Failure::refused("The window's settings file does not read as its settings, so nothing was written; the window rewrites it at its next save.", "damaged");
+    // A portable copy whose window never saved: its VibeServe-data, the one folder above the
+    // settings folder, made first (the lock makes only the settings folder itself).
+    if let Some(dir) = &s.portable {
+        let _ = crate::portable::make_data_root(dir);
+    }
     let held = crate::store_lock::take(&s.paths.config, "prefs.json", crate::store_lock::COMPANION_WAIT).map_err(|e| match e {
         NotTaken::Unavailable(w) => refused(w),
         NotTaken::Busy | NotTaken::Stuck | NotTaken::NotOurs => Failure::new("busy", "The window's settings were being written for 5 s, so nothing was written.").with_state("settings_busy"),
@@ -1588,14 +1652,20 @@ fn change_prefs<T>(s: &Services, change: impl FnOnce(&mut crate::Prefs) -> Resul
 /// other's change. A file that does not parse is never written.
 fn settings_cmd(key: &str, value: &str, s: &Services) -> Result<J, Failure> {
     let v = judge_setting(key, value, s)?;
+    // Kept as the window keeps it: a portable copy's folder on its own drive as `?:\rest`; shown
+    // as the path it is today.
+    let kept = match &v {
+        Val::Folder(Some(t)) => Val::Folder(Some(crate::portable::keep_root(t, s.drive))),
+        other => other.clone(),
+    };
     let (before, after) = change_prefs(s, |p| {
-        let before = setting_json(p, key);
+        let before = setting_json(&resolved(p.clone(), s), key);
         // The window keeps syslog on at least one protocol (it saves none of a change to neither).
         if v == Val::Flag(false) && ((key == "syslog-udp" && !p.syslog_tcp) || (key == "syslog-tcp" && !p.syslog_udp)) {
             return Err(Failure::refused("Syslog listens on UDP, TCP or both: the other one is off, so nothing was written.", "last_protocol"));
         }
-        put_setting(p, key, &v);
-        Ok((before, setting_json(p, key)))
+        put_setting(p, key, &kept);
+        Ok((before, setting_json(&resolved(p.clone(), s), key)))
     })?;
     let procs = s.window_exe.as_ref().and_then(|e| s.sys.processes_of(e));
     let running = procs.map(|p| !p.found.is_empty());

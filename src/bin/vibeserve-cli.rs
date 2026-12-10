@@ -1,7 +1,8 @@
 // VibeServe-cli.exe: VibeServe's command line for scripts and AI agents (src/cli.rs). A console
 // program beside the window's exe, so every shell waits for it and reads its stdout; it never
-// makes a window, never serves (no socket, no listening, nothing sent), and never changes the
-// window's settings, its firewall rules or its files.
+// makes a window and never serves (no socket, no listening, nothing sent). It changes the
+// window's settings only through `settings set`, and adds firewall rules only through `firewall
+// allow` in an elevated shell; it never removes any, and never touches the window's other files.
 
 fn main() {
     // DLL hardening, first of all, as in the window's exe: every DLL loaded from
@@ -24,6 +25,7 @@ fn main() {
     }
     // The command, its document on stdout, its exit code (tests/pe.rs checks this is all); the
     // services are built inside the command line's run, after its panic hook is in place, from the
-    // window's own folders (`cli::folders`: the dev home in a dev-hooks build).
+    // window's own folders (`cli::folders`: a portable copy's beside the exe, the dev home in a
+    // dev-hooks build).
     std::process::exit(vibeserve::cli::run(std::env::args_os().skip(1).collect(), || vibeserve::cli::Services::system(vibeserve::cli::folders())));
 }
