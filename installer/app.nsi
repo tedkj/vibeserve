@@ -74,7 +74,7 @@ Function RestartIfAsked
   ${EndIf}
 FunctionEnd
 
-; Only a folder inside the user's own profile, $PROFILE or $LOCALAPPDATA (review X15SIG-1): a
+; Only a folder inside the user's own profile, $PROFILE or $LOCALAPPDATA: a
 ; folder made anywhere else, say C:\Tools\${NAME}, inherits the drive's "Authenticated Users:
 ; Modify", so another account on the PC could swap the exe. No ".." anywhere, so a path that
 ; starts in the profile can't climb out of it. $R8 is 1 when $INSTDIR is fine, else 0.

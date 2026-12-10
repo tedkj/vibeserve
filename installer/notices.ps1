@@ -59,7 +59,7 @@ foreach ($p in $shipped) {
         $texts += ([IO.File]::ReadAllText($f.FullName) -replace "`r`n", "`n").Trim()
     }
     # A licence text that points at another file by path ("See third_party/fiat/LICENSE."): that
-    # file too, found anywhere in the crate by the end of its path (X15DEP-6). One the crate doesn't
+    # file too, found anywhere in the crate by the end of its path. One the crate doesn't
     # carry needs a line in $pointedAt, or the build stops.
     $refs = @($texts | ForEach-Object { [regex]::Matches($_, '(?<![\w./:-])((?:[\w.-]+/)+(?:LICEN[CS]E|COPYING)[\w-]*(?:\.(?:txt|md))?)') } | ForEach-Object { $_.Groups[1].Value -replace '^(\./)+', '' } | Sort-Object -Unique)
     if ($refs.Count) {

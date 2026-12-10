@@ -79,7 +79,7 @@ pub struct Tuning {
     pub bound_delay: Duration,
 }
 
-/// Closing waits at most this long (DECISIONS: "a few seconds at most").
+/// Closing waits at most this long (a few seconds).
 pub const EXIT_WAIT: Duration = Duration::from_secs(6);
 
 impl Default for Tuning {
@@ -111,7 +111,7 @@ pub struct Services {
     pub paths: Paths,
     /// What "All addresses" binds: `[::]` for real; the tests bind loopback (a server on every
     /// address would wake Windows Firewall's own prompt). A loopback address here stands in for
-    /// every address: a socket bound on it counts as beyond this PC (RL7-1), so it must not be
+    /// every address: a socket bound on it counts as beyond this PC, so it must not be
     /// `PC_ONLY`'s 127.0.0.1.
     pub all_bind: Bind,
     pub locale: Locale,
@@ -141,7 +141,7 @@ impl Services {
     /// `net::fetch_release_list`, and is the only place that names it.
     pub fn system(paths: Paths, fetch: Fetcher<str, Fetched>) -> Services {
         // The exe's identity as this process started from it, taken now, before an install
-        // could replace it, and handed to every check (FED3, RVD7).
+        // could replace it, and handed to every check.
         let started = crate::trust::exe_identity();
         Services {
             copy: Box::new(|t| crate::host::copy_text(t).is_ok()),
@@ -180,7 +180,7 @@ impl Services {
 /// How often the window looks whether a running check has its answer.
 const CHECK_POLL_MS: u64 = 50;
 
-/// `fetch` on a thread of its own, waited for at most `deadline` (FETCH_DEADLINE, review RAB-3):
+/// `fetch` on a thread of its own, waited for at most `deadline` (FETCH_DEADLINE):
 /// past it the answer is `TimedOut`, whatever the site or a proxy is doing, and the thread is
 /// left to end by itself (the real fetcher's read loop stops at the same deadline, and WinHTTP's
 /// own timeouts bound each step); its late answer goes nowhere.
@@ -225,14 +225,14 @@ impl Srv {
     }
 }
 
-/// RL7-1: the one source of truth for whether VibeServe is open beyond this PC, shared with the
+/// The one source of truth for whether VibeServe is open beyond this PC, shared with the
 /// workers that bind. Under one lock: the firewall read the window holds and every socket bound
 /// now, by its real local address. A bind is judged and made under it (one beyond this PC that
 /// the read does not allow is never made), its sockets enter `open` in the same step, and they
 /// leave only once they are closed (`Live`). What the window shows is derived from both:
 /// while a socket in `open` is beyond this PC and the newest read does not allow it, the window
 /// shows the read it showed before (`prev`), so "unknown" or "this PC only" is never shown while
-/// such a socket is bound. RL9-2: once that socket is only a stopped server's, kept by a thread
+/// such a socket is bound. Once that socket is only a stopped server's, kept by a thread
 /// its stop left (`left`), the window shows the newest read and its firewall state says a
 /// stopped server is still closing and may still hold a socket on the network (RSA-3: judged on
 /// its sockets as bound, not on what the left threads hold), until that thread ends.
@@ -272,7 +272,7 @@ impl Shared {
     }
 
     /// `read` lets these (TCP?, port) pairs listen beyond this PC: a Private network, or a
-    /// user's rule for them on the active profiles (RIN1-3, RF1-3).
+    /// user's rule for them on the active profiles.
     fn allows(&self, read: Option<&FwRead>, ports: &[(bool, u16)]) -> bool {
         !matches!(need_of(read, &self.exe, ports), Need::Public | Need::Reading | Need::ReadFailed(_))
     }
@@ -288,7 +288,7 @@ impl Shared {
         self.unallowed(net, false)
     }
 
-    /// RL9-2: only a thread a stop left may hold such a socket (until it ends; a file call deaf
+    /// Only a thread a stop left may hold such a socket (until it ends; a file call deaf
     /// to the stop may never return). Judged on the stopped server's sockets as bound, not on
     /// what its left threads hold (RSA-3), so the window says "may".
     fn stuck(&self, net: &Net) -> bool {
@@ -302,7 +302,7 @@ impl Shared {
 }
 
 /// A server bound now and its place in `Net::open`. Its sockets leave the set only once they
-/// are closed (RL8-1): `close` stops the server, and its entry goes then or, when the stop left
+/// are closed: `close` stops the server, and its entry goes then or, when the stop left
 /// threads (each may hold one of its sockets: the listener, a transfer's, a connection's), once
 /// the last of them has ended. A drop closes it the same way.
 struct Live {
@@ -384,7 +384,7 @@ impl Drop for Live {
 enum Msg {
     Entry(Kind, Entry),
     Syslog(Vec<Message>),
-    /// `bind`: the bind made, as the card shows it (chosen at bind time, RL6-1, RL7-1).
+    /// `bind`: the bind made, as the card shows it (chosen at bind time).
     Started { kind: Kind, epoch: u64, bind: Bind, res: Result<Live, (String, bool)> },
     /// A server dropped off the UI thread is gone (a hold on the firewall's state may end).
     Closed,
@@ -541,7 +541,7 @@ struct Slot {
     phase: Phase,
 }
 
-/// Where a server listens while no Private network is active (SEC-Serve-1, RIN1-3): this PC
+/// Where a server listens while no Private network is active: this PC
 /// only, so nothing else (a rule left by a crash, Windows' own "allow access" prompt) can let
 /// the network in.
 pub const PC_ONLY: Bind = Bind::One(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
@@ -571,7 +571,7 @@ type SharedSession = Arc<Mutex<Option<Box<dyn GateSession>>>>;
 
 #[derive(Default)]
 struct Fw {
-    /// The reads themselves are in `Net` (RL7-1).
+    /// The reads themselves are in `Net`.
     reading: bool,
     read_epoch: u64,
     session: Option<SharedSession>,
@@ -620,7 +620,7 @@ struct State {
     closing: bool,
     /// A card's long address list shown whole ("+N more" clicked).
     addrs_open: [bool; 3],
-    /// How many `Msg::Closed` the window has had (tests: a closed entry is told, RL9-3).
+    /// How many `Msg::Closed` the window has had (tests: a closed entry is told).
     closes: usize,
     /// The install check: its number (an answer for another one does nothing), and while it
     /// runs, where its answer comes from.
@@ -664,8 +664,8 @@ fn prefs_writer(store: Store<Prefs>, pending: Arc<AtomicUsize>) -> Sender<()> {
 
 /// At exit (and in tests): let the prefs writer take every change waiting (at most `limit`), then
 /// write what is unwritten, on a thread of its own, waited for at most `limit` too: a prefs file
-/// on a share that stopped answering never holds the window's thread for good (VibePing PING-8,
-/// review X15CON-4). When either wait gives up, the store is stopped (`Store::stop`): after this
+/// on a share that stopped answering never holds the window's thread for good (as in
+/// VibePing). When either wait gives up, the store is stopped (`Store::stop`): after this
 /// returns, the only write that can still land is one already inside `write_atomic` at that
 /// moment (whole or not at all; the folder made if missing, so a caller that removes the folder
 /// waits for it first with `Store::settle`). Every later flush writes nothing; the changes not
@@ -766,7 +766,7 @@ impl App {
             me: RefCell::new(std::rc::Weak::new()),
             inbox,
             slots: RefCell::new(slots),
-            // No read yet: this PC only (RF1-3).
+            // No read yet: this PC only.
             sh: Arc::new(Shared {
                 net: Mutex::new(Net { read: None, prev: None, open: Default::default(), left: Default::default(), next: 0 }),
                 exe: svc.gate.exe(),
@@ -1130,7 +1130,7 @@ impl App {
                 }
             })
         });
-        // R-SERVE-1: the receivers hand their last batches to the writer until they stop.
+        // The receivers hand their last batches to the writer until they stop.
         for t in &stops {
             crate::syslog::wait_for(t, deadline);
         }
@@ -1174,7 +1174,7 @@ impl App {
         let installed = true;
         std::thread::spawn(move || {
             let local = inspect(&installed);
-            // The exe updated or replaced under this one while it ran: nothing to compare (FED3).
+            // The exe updated or replaced under this one while it ran: nothing to compare.
             let rows = if local.replaced {
                 crate::check::replaced_rows(&release, &local)
             } else {
@@ -1316,7 +1316,7 @@ impl App {
             if !tuning.start_delay.is_zero() {
                 std::thread::sleep(tuning.start_delay);
             }
-            // RL7-1: this worker's own bind and ports are judged against the read held now, and
+            // This worker's own bind and ports are judged against the read held now, and
             // the bind is made and its sockets enter the set, all under one lock: a bind beyond
             // this PC that the read does not allow is never made (it is this PC's instead), and
             // nothing reads the set between the bind and its entry.
@@ -1371,7 +1371,7 @@ impl App {
             Ok(live) => {
                 self.slot(k, |sl| sl.phase = Phase::Running(live, bind));
                 self.ticker_on();
-                // RL5-2, RL6-1: a read landed between its bind and now (unknown or Public since,
+                // A read landed between its bind and now (unknown or Public since,
                 // or known again): it stops, then starts again on the bind allowed now, one bind
                 // of the port at a time, as `fw_read`'s restarts do. Until a socket beyond this
                 // PC is closed, the window shows the read before (`Shared::held`).
@@ -1548,7 +1548,7 @@ impl App {
             r.epoch += 1;
             (r.path.clone(), r.is_default, r.epoch)
         };
-        // This user's profile and every other one Windows lists (RIN1-1): none of them, and no
+        // This user's profile and every other one Windows lists: none of them, and no
         // folder that holds one, is ever the root.
         let mut profiles = vec![self.svc.paths.profile.clone()];
         profiles.extend(self.svc.paths.others.iter().cloned());
@@ -1702,10 +1702,10 @@ impl App {
             stale
         };
         {
-            // RL7-1: from here on every bind is judged on this read. While a server's socket is
+            // From here on every bind is judged on this read. While a server's socket is
             // beyond what the read before allowed, the window still shows the one before that
             // (`prev` stays); else the read it showed until now (a stopped server's left
-            // thread holds none of it, RL9-2: `Shared::stuck`).
+            // thread holds none of it: `Shared::stuck`).
             let mut net = lock(&self.sh.net);
             if !self.sh.held(&net) {
                 net.prev = net.read.take();
@@ -1722,11 +1722,11 @@ impl App {
                 r
             })));
         }
-        // RIN1-3: a server started for this PC only while no Private network was active (or
+        // A server started for this PC only while no Private network was active (or
         // for the network while one was) starts again on the bind the network allows now.
-        // RF1-3: a read that failed is no Private network either, so a server on the network
+        // A read that failed is no Private network either, so a server on the network
         // goes back to this PC only, and one read that succeeds opens it again.
-        // A server still starting is checked the same way once it is up (`started`, RL5-2).
+        // A server still starting is checked the same way once it is up (`started`).
         for k in KINDS {
             if self.slot(k, |sl| sl.running()) && self.open_beyond(k) != self.may_open(k) {
                 self.restart(k);
@@ -1774,14 +1774,14 @@ impl App {
         self.read_with(shown, |r| need_of(r, &self.sh.exe, &ports))
     }
 
-    /// `f` on the newest read, or on the one the window shows (RL7-1). It runs under `Net`'s
+    /// `f` on the newest read, or on the one the window shows. It runs under `Net`'s
     /// lock: it must not take it again.
     fn read_with<R>(&self, shown: bool, f: impl FnOnce(Option<&FwRead>) -> R) -> R {
         let net = lock(&self.sh.net);
         f(if shown { self.sh.shown(&net) } else { net.read.as_ref() })
     }
 
-    /// RL7-1: the running server's sockets, as bound, include one beyond this PC (from the
+    /// The running server's sockets, as bound, include one beyond this PC (from the
     /// set, never from the settings).
     fn open_beyond(&self, k: Kind) -> bool {
         let Some(id) = self.slot(k, |sl| if let Phase::Running(l, _) = &sl.phase { l.id() } else { None }) else { return false };
@@ -1791,7 +1791,7 @@ impl App {
 
     /// A bind of this server's settings made now would be beyond this PC: its address is, and
     /// the newest read allows its ports there. Else it is `PC_ONLY` while no Private network is
-    /// active (RIN1-3) and while the firewall's state is not read or could not be read (RF1-3):
+    /// active and while the firewall's state is not read or could not be read:
     /// unknown is not Private, and a firewall that cannot be read is often one whose service is
     /// stopped, which blocks nothing. The worker judges its own bind the same way (`start_now`).
     fn may_open(&self, k: Kind) -> bool {
@@ -2265,7 +2265,7 @@ impl App {
         self.refresh();
     }
 
-    /// SEC-Serve-2: a log folder off the fixed local drives (a share, a stick) is said plainly.
+    /// A log folder off the fixed local drives (a share, a stick) is said plainly.
     fn warn_log_folder(&self, folder: &Path) {
         if !crate::dialogs::local_fixed(folder) {
             self.toast(&format!("The log folder {} is not on a fixed local drive: syslog messages can carry passwords and configurations, and anyone who can open that folder can read them.", crate::text::clean_path(folder)), ToastKind::Info, None);
@@ -2387,8 +2387,8 @@ impl App {
         self.show_consent();
     }
 
-    /// "This network is not Private (Public)": the profiles Windows names, Domain included
-    /// (RIN1-7).
+    /// "This network is not Private (Public)": the profiles Windows names, Domain
+    /// included.
     fn not_private(&self) -> String {
         self.read_with(true, |r| match r {
             Some(Ok((st, _))) if !st.profiles.is_empty() => format!("This network is not Private ({})", st.profiles),
@@ -2568,7 +2568,7 @@ impl App {
         let needed = KINDS.iter().any(|&k| self.slot(k, |sl| sl.live()) && self.need_shown(k) == Need::Rule);
         let covered = KINDS.iter().any(|&k| self.slot(k, |sl| sl.live()) && self.need_shown(k) == Need::Covered);
         let not_private = self.not_private();
-        // The status the window shows (RL7-1: never "unknown" while a socket beyond this PC is
+        // The status the window shows (never "unknown" while a socket beyond this PC is
         // bound), copied out of `Net`'s lock.
         let shown: Option<Result<Status, String>> = self.read_with(true, |r| r.map(|x| x.as_ref().map(|(st, _)| st.clone()).map_err(String::clone)));
         let stuck = self.sh.stuck(&lock(&self.sh.net));
@@ -2577,7 +2577,7 @@ impl App {
         let f = self.fw.borrow();
         let held = f.held.len();
         let v = match &shown {
-            // RL9-2: never "unknown" or "not shared" while a stopped server's thread may still
+            // Never "unknown" or "not shared" while a stopped server's thread may still
             // hold a socket on the network, and never the state from before its stop either.
             // RSA-3: judged on the stopped server's sockets as bound, not on what its left
             // threads hold, so the tip says only what is known. RSA-2: a click still reads the
@@ -2585,8 +2585,8 @@ impl App {
             _ if stuck => FirewallView { text: s("Firewall: a server is still closing"), kind: 2, tip: s(closing_tip(read_failed)), action: read_failed },
             None => FirewallView { text: s("Firewall: checking…"), kind: 0, tip: s("Reading Windows Firewall's state (no admin needed)."), action: false },
             Some(Err(e)) => FirewallView { text: s("Firewall: unknown"), kind: 2, tip: s(format!("Windows Firewall's state could not be read ({}), so the servers listen on this PC only until it can be. Click to try again.", crate::text::clean(e))), action: true },
-            // SEC-Serve-1: no Private network, no sharing (unless a rule of the user's lets it
-            // in): the servers listen on this PC only, whatever the firewall's state (RIN1-3).
+            // No Private network, no sharing (unless a rule of the user's lets it
+            // in): the servers listen on this PC only, whatever the firewall's state.
             Some(Ok(st)) if st.active & crate::firewall::PRIVATE == 0 && !covered => FirewallView {
                 text: s(if st.profiles.is_empty() || st.profiles.contains(',') { "No Private network: not shared".to_string() } else { format!("{} network: not shared", st.profiles) }),
                 kind: 2,
@@ -2797,7 +2797,7 @@ impl App {
     }
 
     /// The addresses changed (debounced; tests call it directly): the adapters are read again,
-    /// and the firewall's state, since another network may be another profile (RIN1-3).
+    /// and the firewall's state, since another network may be another profile.
     pub fn network_changed(&self) {
         self.read_adapters();
         self.read_firewall_again();
@@ -2841,7 +2841,7 @@ fn bind_words(e: &BindError, proto: &str, port: u16, bind: &Bind, owners: &(dyn 
     }
 }
 
-/// What a thread a stop left most likely waits on (RSD-1): a file call deaf to the stop, and for
+/// What a thread a stop left most likely waits on: a file call deaf to the stop, and for
 /// HTTP also a download blocked in a send to a client that stopped reading (`shutdown` does not
 /// wake that send; its write timeout, the idle time, ends it).
 fn left_cause(k: Kind) -> &'static str {
@@ -2851,8 +2851,8 @@ fn left_cause(k: Kind) -> &'static str {
     }
 }
 
-/// The toast for a stop that left `left` threads of `k`'s server (RSD-1): what they most likely
-/// wait on, and no promise that they end, since a file call may never return (DECISIONS).
+/// The toast for a stop that left `left` threads of `k`'s server: what they most likely
+/// wait on, and no promise that they end, since a file call may never return.
 pub fn left_toast(k: Kind, left: usize) -> String {
     let (name, what) = match k {
         Kind::Tftp => ("TFTP", "transfer"),
@@ -2863,7 +2863,7 @@ pub fn left_toast(k: Kind, left: usize) -> String {
     format!("{name} stopped, but {n} not ended yet, most likely waiting on {}. {they} once that lets go, which may take a while.", left_cause(k))
 }
 
-/// The tip of "Firewall: a server is still closing" (RSA-3, RSD-1): claims no more than is known,
+/// The tip of "Firewall: a server is still closing": claims no more than is known,
 /// whichever server it is, and offers the click only while the newest read failed (RSA-2).
 pub fn closing_tip(read_failed: bool) -> String {
     format!(

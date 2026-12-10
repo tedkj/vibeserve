@@ -29,14 +29,14 @@ if ($Version -eq "") {
     $Version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 }
 # x.y.z with an optional -pre part (0.1.0-preview), as the app reads it (check::version, `Ver`
-# below); a published preview gets its entry too (X15SIG-6).
+# below); a published preview gets its entry too.
 if ($Version.Length -gt 32 -or $Version -cnotmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?\z') { throw "not a release version: $Version" }
 
-# Versions ordered as the app orders them (check::compare, review RAB-6): the three numbers
+# Versions ordered as the app orders them (check::compare): the three numbers
 # each by value, a pre-release before its release, two pre-releases part by part (digits by
 # value and before words, words by their text, the shorter first). A version the app wouldn't
 # read (check::version) stops the script. The patterns end in \z, not $: in .NET, $ also matches
-# before a final line break, which would go into the list's JSON raw (review RRAB-4).
+# before a final line break, which would go into the list's JSON raw.
 function Ver([string]$v) {
     if ($v.Length -gt 32 -or -not ($v -cmatch '^([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?:-([A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*))?\z')) { throw "not a version number: $v" }
     return @{ Nums = @([long]$Matches[1], [long]$Matches[2], [long]$Matches[3]); Pre = $Matches[4] }

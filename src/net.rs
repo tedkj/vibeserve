@@ -2,15 +2,15 @@
 //! only when the button is pressed. WinHTTP (Windows' own, through windows-sys): HTTPS only, to
 //! `check::HOST` only, port 443, TLS 1.2 or newer, redirects off, the system's proxy settings,
 //! short timeouts for each step and `check::FETCH_DEADLINE` for the whole fetch, at most
-//! `check::LIST_CAP` bytes per file. Every setting must take, or nothing is fetched (review
-//! RAB-3). What comes back is checked elsewhere (`check`): its minisign signature first, then
+//! `check::LIST_CAP` bytes per file. Every setting must take, or nothing is fetched.
+//! What comes back is checked elsewhere (`check`): its minisign signature first, then
 //! its contents.
 //!
 //! No test can reach the network: this module is the exe's alone and in no test build (main.rs
 //! declares it `#[cfg(not(test))] mod net;`; the lib, the integration tests and the exe's own
-//! unit tests never have it, review RAB-2), and it holds no test of its own (review RRAB-1). The
+//! unit tests never have it), and it holds no test of its own. The
 //! rules it follows that can be pure are in `check` and tested there; tests/pe.rs pins the rest
-//! by this file's tokens, their order too (review RRAB-2), and that only `main` names
+//! by this file's tokens, their order too, and that only `main` names
 //! `fetch_release_list`. winhttp.dll is delay-loaded (build.rs), so it loads on the first
 //! press, after `main`'s SetDefaultDllDirectories, from System32 only.
 

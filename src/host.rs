@@ -10,10 +10,10 @@ pub struct Paths {
     pub local_data: PathBuf,
     /// The root folder until the user picks one: %USERPROFILE%\VibeServe.
     pub default_root: PathBuf,
-    /// The user's profile folder itself: never shared whole (SEC-Serve-1).
+    /// The user's profile folder itself: never shared whole.
     pub profile: PathBuf,
     /// Every user's profile folder Windows lists (`user_profiles`, read at start): none of them,
-    /// and no folder that holds one, is ever the root (RIN1-1). The rigs leave it empty, so no
+    /// and no folder that holds one, is ever the root. The rigs leave it empty, so no
     /// test opens a real profile.
     pub others: Vec<PathBuf>,
 }
@@ -122,7 +122,7 @@ pub fn windows_dir(system: bool) -> Option<PathBuf> {
 
 /// Explorer parses its own command line: the path goes in quotes (after /select, when
 /// selecting). Built from the path's exact units, never a lossy string (a name with a lone
-/// surrogate must still be found: VibeRename RR-7); `"` cannot be in a Windows name.
+/// surrogate must still be found, as in VibeRename); `"` cannot be in a Windows name.
 pub fn reveal_arg(path: &Path, select: bool) -> std::ffi::OsString {
     let mut arg = std::ffi::OsString::from(if select { "/select,\"" } else { "\"" });
     arg.push(path.as_os_str());
@@ -323,8 +323,8 @@ pub fn clipboard_text(text: &str) -> String {
 }
 
 /// Every user's profile folder Windows knows on this PC (ProfileList in HKLM, read only): the
-/// accounts' (`S-1-5-21-…`, Entra ID `S-1-12-1-…`), not the service accounts'. SEC-Serve-1
-/// (RIN1-1): none of them, and no folder that holds one, is ever a root.
+/// accounts' (`S-1-5-21-…`, Entra ID `S-1-12-1-…`), not the service accounts'.
+/// None of them, and no folder that holds one, is ever a root.
 pub fn user_profiles() -> Vec<PathBuf> {
     use windows_sys::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW};
     let mut out = Vec::new();
@@ -393,7 +393,7 @@ pub struct Px {
     pub bottom: i32,
 }
 
-/// Where a window's visible frame goes so it fits the monitor's work area (X15A11Y-3): a side
+/// Where a window's visible frame goes so it fits the monitor's work area: a side
 /// longer than the area's shrinks to it, then the frame moves inside the area (left and top edges
 /// first). None when it already fits. The window's minimum size still wins: Windows keeps it
 /// (WM_GETMINMAXINFO), so a window whose minimum is bigger than the area ends up at its minimum.
@@ -406,7 +406,7 @@ pub fn fit_frame(frame: Px, work: Px) -> Option<Px> {
     (fitted != frame).then_some(fitted)
 }
 
-/// Where a maximized window's restore rectangle goes (X15RFTP-4), so that it comes back fitted
+/// Where a maximized window's restore rectangle goes, so that it comes back fitted
 /// when the user restores it. That rectangle is in workspace coordinates (GetWindowPlacement),
 /// which count from the primary monitor's work area; `work` (the window's monitor) and `primary`
 /// are work areas in screen coordinates. None when it already fits.
@@ -415,13 +415,13 @@ pub fn fit_restored(normal: Px, work: Px, primary: Px) -> Option<Px> {
     fit_frame(normal, Px { left: work.left - dx, top: work.top - dy, right: work.right - dx, bottom: work.bottom - dy })
 }
 
-/// Fit a window that has just opened into its monitor's work area (X15A11Y-3; `fit_frame`):
+/// Fit a window that has just opened into its monitor's work area (`fit_frame`):
 /// the window opens at its preferred size, sized for a big screen at 100 %, which on a 1080p
 /// laptop at 150 % runs past the taskbar and puts the toasts and the status line out of sight.
 /// All in physical pixels (the process is per-monitor DPI aware, so no scaling): the work area of
 /// the monitor the window is on, and its visible frame (DWM's, without the invisible resize
 /// borders, which go back on around it). A window started maximized gets its restore rectangle
-/// fitted instead (X15RFTP-4). None while the window is not on screen yet or minimized (try
+/// fitted instead. None while the window is not on screen yet or minimized (try
 /// again on a later event: the restore); else whether it changed.
 pub fn fit_to_work_area(hwnd: isize) -> Option<bool> {
     use windows_sys::Win32::Foundation::{POINT, RECT};

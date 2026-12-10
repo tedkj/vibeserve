@@ -132,7 +132,7 @@ export component AboutDialog {
 
     // The answer in sight when it lands: the middle scrolls to its end, where "This install" is,
     // so its rows and the note show on a short window too (a keyboard user has no other way to
-    // scroll there; review RAB-4). Where it all fits, this is the top.
+    // scroll there). Where it all fits, this is the top.
     changed checking => {
         if (!root.checking) {
             flick.content-y = Math.min(0px, flick.height - body.preferred-height);

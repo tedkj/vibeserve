@@ -56,9 +56,9 @@ pub const RETRIES: u32 = 5;
 pub const MAX_TIMEOUT: u64 = 30;
 pub const MAX_WINDOW: usize = 64;
 pub const MAX_TRANSFERS: usize = 32;
-/// One address runs at most this many of them at once (IN-VibeServe-3).
+/// One address runs at most this many of them at once.
 pub const PER_PEER: usize = 8;
-/// The log's words for a request from outside the local network (SNA4).
+/// The log's words for a request from outside the local network.
 pub const OUTSIDE: &str = "ignored: not on this PC's local network";
 
 /// What the server runs with (tests lower the caps and the pace).
@@ -66,9 +66,9 @@ pub const OUTSIDE: &str = "ignored: not on this PC's local network";
 pub struct Tuning {
     pub max_transfers: usize,
     pub per_peer: usize,
-    /// The slowest a transfer may run (IN-VibeServe-3).
+    /// The slowest a transfer may run.
     pub pace: crate::listen::Pace,
-    /// Whether a peer may make a request (SNA4): `listen::on_lan` in the app (tests: every peer
+    /// Whether a peer may make a request: `listen::on_lan` in the app (tests: every peer
     /// is loopback, so they stand in another rule).
     pub lan: fn(IpAddr) -> bool,
 }
@@ -279,7 +279,7 @@ pub fn negotiate(options: &[(&[u8], &[u8])], write: bool, netascii: bool, file_s
 // ---------- netascii ----------
 
 /// A file's bytes as netascii on the wire. Windows text already ends its lines with CR LF, which
-/// passes as is; a lone LF becomes CR LF and a lone CR becomes CR NUL (DECISIONS.md).
+/// passes as is; a lone LF becomes CR LF and a lone CR becomes CR NUL.
 pub struct ToNetascii<R: Read> {
     inner: R,
     out: VecDeque<u8>,
@@ -400,7 +400,7 @@ pub enum Fail {
     Declined,
     /// The server stopped.
     Stopped,
-    /// The client fell behind the pace (IN-VibeServe-3): ended with "too slow".
+    /// The client fell behind the pace: ended with "too slow".
     Slow,
     /// We ended it with this error (sent to the peer).
     Local(u16, String),
@@ -463,7 +463,7 @@ fn read_block(src: &mut dyn Read, len: usize) -> std::io::Result<Vec<u8>> {
 
 /// Send a file (RRQ). With `send_oack`, the OACK goes first and must be acknowledged with ACK 0.
 /// Returns the bytes the client acknowledged. `progress` hears the bytes so far and says whether
-/// the transfer keeps its pace (false: it ends as too slow, IN-VibeServe-3).
+/// the transfer keeps its pace (false: it ends as too slow).
 pub fn send(link: &mut dyn Link, src: &mut dyn Read, a: &Agreed, send_oack: bool, retries: u32, progress: &dyn Fn(u64) -> bool) -> Result<u64, Fail> {
     let mut buf = vec![0u8; 65_536];
     if send_oack {
@@ -474,7 +474,7 @@ pub fn send(link: &mut dyn Link, src: &mut dyn Read, a: &Agreed, send_oack: bool
         loop {
             match link.recv(&mut buf, deadline).map_err(io)? {
                 Got::Timeout => {
-                    // RIN1-5: the pace holds on a quiet link too (a spoofed RRQ never ACKs).
+                    // The pace holds on a quiet link too (a spoofed RRQ never ACKs).
                     if !progress(0) {
                         let _ = link.send(&error(E_UNDEFINED, "too slow"));
                         return Err(Fail::Slow);
@@ -519,7 +519,7 @@ pub fn send(link: &mut dyn Link, src: &mut dyn Read, a: &Agreed, send_oack: bool
         'wait: loop {
             match link.recv(&mut buf, deadline).map_err(io)? {
                 Got::Timeout => {
-                    // RIN1-5: judged on every timeout, not only when an ACK moves it on.
+                    // Judged on every timeout, not only when an ACK moves it on.
                     if !progress(acked) {
                         let _ = link.send(&error(E_UNDEFINED, "too slow"));
                         return Err(Fail::Slow);
@@ -592,7 +592,7 @@ pub fn receive(link: &mut dyn Link, sink: &mut dyn Sink, a: &Agreed, send_oack: 
     loop {
         match link.recv(&mut buf, deadline).map_err(io)? {
             Got::Timeout => {
-                // RIN1-5: judged on every timeout, not only when a block moves it on.
+                // Judged on every timeout, not only when a block moves it on.
                 if !progress(total) {
                     let _ = link.send(&error(E_UNDEFINED, "too slow"));
                     return Err(Fail::Slow);
@@ -713,13 +713,13 @@ pub struct Server {
 
 impl Server {
     /// Stop, waiting at most `HALT_WAIT`: how many threads were left running (a transfer in a
-    /// file open that ignores the stop; it ends when that open lets go, which may be never: see
-    /// DECISIONS).
+    /// file open that ignores the stop; it ends when that open lets go,
+    /// which may be never).
     pub fn stop(self) -> usize {
         self.stop_left().count()
     }
 
-    /// Stop as stop does: the threads it left, to see when they end (RL8-1).
+    /// Stop as stop does: the threads it left, to see when they end.
     pub fn stop_left(mut self) -> crate::listen::Left {
         self.halt(crate::listen::HALT_WAIT)
     }
@@ -768,7 +768,7 @@ fn listener(sock: UdpSocket, ready: Ready, bind: Bind, stop: Arc<Stop>, shared: 
     let mut next_id: u64 = 1;
     loop {
         sessions.retain(|h| !h.is_finished());
-        // RL8-1: on every turn, not only when the socket is quiet (a steady stream of requests
+        // On every turn, not only when the socket is quiet (a steady stream of requests
         // never keeps it open past its stop).
         if stop.stopped() {
             break;
@@ -797,7 +797,7 @@ fn listener(sock: UdpSocket, ready: Ready, bind: Bind, stop: Arc<Stop>, shared: 
         };
         let pkt = &buf[..n];
         let started = crate::host::now_filetime();
-        // SNA4: a peer outside the local network gets no answer at all (no error either: a
+        // A peer outside the local network gets no answer at all (no error either: a
         // spoofed source must not make this server send anything); its requests are logged.
         if !(tuning.lan)(peer.ip()) {
             if let Ok(Packet::Request { write, file, mode, options }) = parse(pkt) {
@@ -822,7 +822,7 @@ fn listener(sock: UdpSocket, ready: Ready, bind: Bind, stop: Arc<Stop>, shared: 
                     refuse(E_UNDEFINED, &format!("server busy: {} transfers running", tuning.max_transfers), req_text, format!("refused: {} transfers already running", tuning.max_transfers));
                     continue;
                 }
-                // IN-VibeServe-3: one address never takes every slot.
+                // One address never takes every slot.
                 let Some(slot) = peers.take(peer.ip(), tuning.per_peer) else {
                     refuse(E_UNDEFINED, &format!("server busy: {} transfers from your address", tuning.per_peer), req_text, format!("refused: {} transfers already running from this address", tuning.per_peer));
                     continue;
@@ -895,7 +895,7 @@ struct UdpLink<'a> {
 
 impl Link for UdpLink<'_> {
     fn send(&mut self, b: &[u8]) -> std::io::Result<()> {
-        // RL8-1: once the server has stopped, a transfer sends no more data, ACKs or OACKs (one
+        // Once the server has stopped, a transfer sends no more data, ACKs or OACKs (one
         // a stop left in a file call sends nothing when that call returns); an error that ends
         // it may still go.
         if self.stop.stopped() && (b.len() < 2 || u16::from_be_bytes([b[0], b[1]]) != ERROR) {
@@ -955,7 +955,7 @@ fn write_msg(e: &WriteError) -> String {
         WriteError::Exists => "file already exists".into(),
         WriteError::TooBig => "file too large (over 4 GiB)".into(),
         WriteError::DiskFull => "disk full".into(),
-        // SNA3: the uploader is told why.
+        // The uploader is told why.
         WriteError::ExplorerActs => "VibeServe doesn't take shortcut-type files: Windows acts on them just by showing their folder".into(),
         _ => "access violation".into(),
     }

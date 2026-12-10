@@ -87,7 +87,7 @@ fn run(owner: HWND, title: &str, start: Option<&Path>) -> Option<PathBuf> {
             let ok = crate::host::wide("Choose");
             (v.set_ok_button_label)(dlg, ok.as_ptr());
             // A start folder only on a fixed local drive: on a share that does not answer the
-            // picker takes ~20 s to appear (C46, VibeSpace SPE-4).
+            // picker takes ~20 s to appear (as in VibeSpace).
             if let Some(dir) = start.filter(|s| local_fixed(s)).and_then(|s| s.ancestors().find(|a| a.is_dir())).and_then(item_for) {
                 (v.set_folder)(dlg, dir);
                 (vtbl::<ShellItemVtbl>(dir).release)(dir);

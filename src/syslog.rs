@@ -697,7 +697,7 @@ impl Server {
         self.stop_left().count()
     }
 
-    /// Stop as stop does: the threads it left, to see when they end (RL8-1).
+    /// Stop as stop does: the threads it left, to see when they end.
     pub fn stop_left(mut self) -> crate::listen::Left {
         self.halt(crate::listen::HALT_WAIT)
     }
@@ -724,9 +724,9 @@ pub struct Tuning {
     pub idle: Duration,
     pub max_rate: u32,
     pub max_connections: usize,
-    /// TCP connections one address may hold (IN-VibeServe-3).
+    /// TCP connections one address may hold.
     pub per_peer: usize,
-    /// A message must arrive whole within this of its first byte (IN-VibeServe-3).
+    /// A message must arrive whole within this of its first byte.
     pub message_wait: Duration,
     /// Whether a sender may be heard, as HTTP and TFTP ask it: `listen::on_lan` in the app
     /// (tests: every peer is loopback, so they stand in another rule).
@@ -750,7 +750,7 @@ pub fn start(bind: &Bind, port: u16, udp: bool, tcp: bool, tuning: Tuning, sink:
         // Room for a burst (the default 64 KiB holds a few hundred messages): what the system
         // drops before we read it is never counted.
         crate::listen::set_recv_buffer(&s, 4 * 1024 * 1024);
-        // Read from the socket: the controller's set of bound sockets keeps it (RL7-1).
+        // Read from the socket: the controller's set of bound sockets keeps it.
         server.udp = Some(s.local_addr().map_err(|e| (false, BindError::Other(e.to_string())))?);
         let ready = Ready::new(&s, windows_sys::Win32::Networking::WinSock::FD_READ).map_err(|e| (false, BindError::Other(e.to_string())))?;
         let (st, sk, rt, lan) = (stop.clone(), sink.clone(), rate.clone(), tuning.lan);
@@ -788,8 +788,8 @@ fn udp_loop(sock: UdpSocket, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>,
     let mut raws: Vec<Vec<u8>> = Vec::new();
     let mut after_stop = 0;
     loop {
-        // RL8-1: looked at on every turn, not only when the socket is quiet: once stopped it
-        // takes at most one batch more of what is queued (R-SERVE-1), so a steady stream of
+        // Looked at on every turn, not only when the socket is quiet: once stopped it
+        // takes at most one batch more of what is queued, so a steady stream of
         // messages never keeps it open past its stop.
         if stop.stopped() {
             after_stop += 1;
@@ -839,7 +839,7 @@ fn tcp_loop(l: TcpListener, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>, 
     let peers: Arc<crate::listen::Peers> = Default::default();
     loop {
         threads.retain(|t| !t.is_finished());
-        // RL8-1: on every turn, not only when no connection waits (a steady stream of them
+        // On every turn, not only when no connection waits (a steady stream of them
         // never keeps it open past its stop).
         if stop.stopped() {
             break;
@@ -856,7 +856,7 @@ fn tcp_loop(l: TcpListener, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>, 
                     let _ = s.shutdown(std::net::Shutdown::Both);
                     continue;
                 }
-                // IN-VibeServe-3: one address never takes every slot.
+                // One address never takes every slot.
                 let Some(slot) = peers.take(crate::listen::unmap(from).ip(), tuning.per_peer) else {
                     stats.refused.fetch_add(1, Ordering::Relaxed);
                     let _ = s.shutdown(std::net::Shutdown::Both);
@@ -903,7 +903,7 @@ fn connection(mut s: TcpStream, from: SocketAddr, sink: &dyn Sink, rate: &Rate, 
     use std::io::Read;
     let mut f = Framer::new(MAX_MESSAGE);
     let mut buf = vec![0u8; 16 * 1024];
-    // IN-VibeServe-3: when the message under way began (its first byte); it must be whole
+    // When the message under way began (its first byte); it must be whole
     // within `message_wait`. Between messages the idle time stands.
     let mut begun: Option<Instant> = None;
     loop {
@@ -917,7 +917,7 @@ fn connection(mut s: TcpStream, from: SocketAddr, sink: &dyn Sink, rate: &Rate, 
             Err(_) if begun.is_some_and(|t| t.elapsed() >= tuning.message_wait) => {
                 // A drip (or a device that ends its last message without an LF and keeps the
                 // connection open): the connection goes, counted with the broken ones, and what
-                // arrived of the message is still delivered, marked cut (RIN1-6).
+                // arrived of the message is still delivered, marked cut.
                 stats.broken.fetch_add(1, Ordering::Relaxed);
                 let _ = s.shutdown(std::net::Shutdown::Both);
                 if let Some(Frame::Msg(m, _)) = f.end()
@@ -1247,7 +1247,7 @@ fn file_writer(folder: PathBuf, limits: FileLimits, rx: std::sync::mpsc::Receive
     };
     // A failure is said once: the state stays "Failed" until a flush has worked (a line that
     // only entered the buffer is not written yet), so a file that opens but cannot be written
-    // is not told again on every line (RVB6).
+    // is not told again on every line.
     let fail = |why: String, state: &mut FileState| {
         if !matches!(state, FileState::Failed(_)) {
             set(FileState::Failed(why), state);
@@ -1255,7 +1255,7 @@ fn file_writer(folder: PathBuf, limits: FileLimits, rx: std::sync::mpsc::Receive
     };
     type Out = Option<(String, std::io::BufWriter<std::fs::File>, u64)>;
     // The buffer to the disk. On a failure the lines it held are counted as not written first
-    // (so the state is never told without its count, RVB7), then dropped without another try (a
+    // (so the state is never told without its count), then dropped without another try (a
     // retry could land part of them after they were counted). A flush that works after a
     // failure says the file again.
     let flush = |out: &mut Out, state: &mut FileState| {
@@ -1280,7 +1280,7 @@ fn file_writer(folder: PathBuf, limits: FileLimits, rx: std::sync::mpsc::Receive
     loop {
         let got = rx.recv_timeout(Duration::from_secs(1));
         // The buffer reaches the disk once a second: after a quiet second, and in a steady
-        // stream once a second has passed since the last time (RVB4).
+        // stream once a second has passed since the last time.
         if matches!(got, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) || flushed.elapsed() >= Duration::from_secs(1) {
             flushed = Instant::now();
             flush(&mut out, &mut state);
@@ -1313,7 +1313,7 @@ fn file_writer(folder: PathBuf, limits: FileLimits, rx: std::sync::mpsc::Receive
         }
         let name = day_file(&crate::host::local_clock(at));
         if out.as_ref().is_none_or(|(n, _, _)| *n != name) {
-            // The day's last lines: a failed flush is said and counted, as once a second (RVB5).
+            // The day's last lines: a failed flush is said and counted, as once a second.
             flush(&mut out, &mut state);
             out = None;
             let path = folder.join(&name);

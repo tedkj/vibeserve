@@ -3,14 +3,14 @@
 //! (src/bin/vibeserve-cli.rs hands over here). Exactly one JSON document on stdout and an exit
 //! code; no window, dialog, tray, elevation or release-list check.
 //!
-//! It never serves (family rule F8): no socket is made, bound or listened on, nothing is sent and
+//! It never serves: no socket is made, bound or listened on, nothing is sent and
 //! the window is never asked anything. Serving, the write switches and the live logs are the
 //! window's (serving from here waits on the window's own fix for links in the root, and the live
 //! logs on a channel into the window: neither is built). What it changes, at window parity (the
 //! owner's direction, 2026-11-25):
 //! - `settings set`: one of the window's settings (root, log folder, Log to file, a server's port
 //!   or address, syslog's UDP and TCP), judged as the window's controls judge it, written into
-//!   prefs.json under the lock the window's own store takes (`store_lock`, F17).
+//!   prefs.json under the lock the window's own store takes (`store_lock`).
 //! - `firewall allow`: in a shell already elevated by the window's own user, the rules the
 //!   window's firewall prompt adds (`firewall::NewRule::server`, for VibeServe.exe, tagged with
 //!   the running window; they stay until a window starting later removes them as left over), the
@@ -32,7 +32,7 @@
 //!   read back without decoding anything), repeats collapsed, capped.
 //!
 //! The window's settings, root and log folder are read from its prefs.json (read only, capped,
-//! parsed here: the window's store sets a garbled file aside), never from an argument (F13): a root
+//! parsed here: the window's store sets a garbled file aside), never from an argument: a root
 //! or log folder the person saved on a network share is read there, because they saved it.
 //!
 //! Outside text: a syslog line is written by anyone who can send a UDP packet to this PC, with any
@@ -84,7 +84,7 @@ const SOURCES_SHOWN: usize = 20;
 const FOLDER_CAP: usize = 100_000;
 /// `files_read` and `files_skipped` at most (each with its `_total`).
 const FILES_SHOWN: usize = 40;
-/// `--max`'s default (F25: every job has an end).
+/// `--max`'s default (every job has an end).
 const MAX_DEFAULT: std::time::Duration = std::time::Duration::from_secs(110);
 /// `--match` at most (characters).
 const MATCH_CAP: usize = 256;
@@ -279,7 +279,7 @@ pub struct Procs {
     /// Each one's id and start time (FILETIME).
     pub found: Vec<(u32, u64)>,
     /// Processes of the window's file name whose image could not be checked without following
-    /// something (B-Serve-1): an image path the path rule refuses with no server known (a share, a
+    /// something: an image path the path rule refuses with no server known (a share, a
     /// device), or a link, folder or device at it or on its way. Never opened, never counted as
     /// the window.
     pub not_checked: usize,
@@ -395,7 +395,7 @@ impl Places for Services {
 }
 
 /// The places the window's settings name (its root and its log folder): read from prefs.json,
-/// never from an argument, so a server the person saved one on is taken (F13).
+/// never from an argument, so a server the person saved one on is taken.
 struct Saved<'a> {
     servers: Vec<String>,
     svc: &'a Services,
@@ -425,8 +425,8 @@ pub fn folders() -> crate::host::Paths {
     p
 }
 
-/// The window's exe: VibeServe.exe in this exe's own folder, when it is a file there (review
-/// SERVE-N-5). The folder is the one Windows resolves this exe's open handle to, not the spelling
+/// The window's exe: VibeServe.exe in this exe's own folder, when it is a file there.
+/// The folder is the one Windows resolves this exe's open handle to, not the spelling
 /// it was started by (an 8.3 name, a `subst` drive or a junction), and the window's exe is named
 /// as Windows names it, so its processes and its firewall rules are found by what they are.
 fn window_exe() -> Option<PathBuf> {
@@ -570,7 +570,7 @@ enum Image {
 }
 
 /// Whether a process's image path is the window's exe (`want`: its final path as a key; `id`: its
-/// identity, when it could be opened), without following anything (B-Serve-1). The path goes
+/// identity, when it could be opened), without following anything. The path goes
 /// through the path rule with no server known (a share or a device is never opened: not checked),
 /// is walked from its drive down by the guard (each step opened relative to the one above it, a
 /// junction onto a local disk judged by its target, nothing followed), and the file is opened by
@@ -605,7 +605,7 @@ fn image_is(image: &Path, want: &str, id: Option<(u32, u64)>) -> Image {
 /// The processes whose image is `exe`: a snapshot of the process list (names only), then each
 /// one of that file name (or its 8.3 name) asked its full image path (query rights only) and start
 /// time. The image is the window's exe by file identity when it can be opened, by its normalised
-/// final path otherwise (review SERVE-N-5): a window started by any spelling is found. An image
+/// final path otherwise: a window started by any spelling is found. An image
 /// path is opened only through the guard, never followed (`image_is`): one on a share, or with a
 /// link in the way, is counted as not checked.
 fn processes_of(exe: &Path) -> Option<Procs> {
@@ -872,7 +872,7 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
     // Never written into: the app's own folders, and the folders the window serves and logs to
     // (an output put in the root would be served to the network). Those saved folders are read
     // from the settings and looked at only for a command that reads them anyway (status, path)
-    // or that writes an output (B-Serve-2): help, version and a syslog read without --out touch
+    // or that writes an output: help, version and a syslog read without --out touch
     // neither (a root saved on \\nas\pub is not contacted by help).
     let (own, by_text) = protected_folders(s, needs_served(args));
     // Every command but help and version reads the window's settings and its folders: none of
@@ -958,8 +958,8 @@ fn protected_folders(s: &Services, served: bool) -> (Vec<Checked>, Vec<PathBuf>)
     (own, by_text)
 }
 
-/// The folders the window serves from and logs to, as it resolves them, for `--out`'s refusal
-/// (review SERVE-N-1, N-2). Each saved path goes through the path rule with the saved places
+/// The folders the window serves from and logs to, as it resolves them, for `--out`'s refusal.
+/// Each saved path goes through the path rule with the saved places
 /// first. One it takes is resolved as the window resolves it (a root that names a file means that
 /// file's folder, as the window serves it) and protected by identity and by text, the folder as
 /// checked (its verbatim form; the text compare reads it as written). One it refuses is never
@@ -1236,7 +1236,7 @@ fn log_view(p: &crate::Prefs, s: &Services) -> LogView {
         let Some(day) = syslog::day_of_name(&name) else { continue };
         // The window's reader takes any day up to 31 (its pruning, left as it is): a date that
         // does not exist (2026-02-30 would read as 2026-03-02) is no file the window wrote, nor is
-        // one after tomorrow (review SERVE-N-3).
+        // one after tomorrow.
         let odd = if format!("syslog-{}.log", day_text(day)) != name {
             Some("bad_date")
         } else if day > today + 1 {
@@ -1704,7 +1704,7 @@ fn eui64(a: &std::net::Ipv6Addr) -> bool {
     o[11] == 0xFF && o[12] == 0xFE
 }
 
-/// Whether an IPv6 address is personal data beside the point (F10): global (2000::/3: this
+/// Whether an IPv6 address is personal data beside the point: global (2000::/3: this
 /// network's prefix from its provider) or built from a hardware address; one that only carries
 /// an IPv4 address (mapped, compatible, NAT64) is not, as IPv4 is not.
 fn private6(a: &std::net::Ipv6Addr) -> bool {
@@ -1737,7 +1737,7 @@ fn mask6(a: &std::net::Ipv6Addr) -> Option<String> {
     Some(g.join(":"))
 }
 
-/// An address as shown (F10): whole with --private, or when it is no personal data; masked
+/// An address as shown: whole with --private, or when it is no personal data; masked
 /// (`mask6`) otherwise.
 fn shown_ip(a: IpAddr, private: bool) -> String {
     match a.to_canonical() {
@@ -1918,7 +1918,7 @@ fn path_cmd(request: &str, s: &Services, call: &Call) -> J {
                 match m {
                     Miss::NotFound => "Nothing: no such file or folder in the root (or a hidden or system one, which the servers treat as not there).",
                     Miss::Outside => "Nothing: that name leads out of the root, which the servers refuse.",
-                    // The servers' own open shares reading and deleting, not writing (D-Serve-1):
+                    // The servers' own open shares reading and deleting, not writing:
                     // a file another program has open for writing is busy, not refused for good.
                     Miss::Busy => "Nothing now: the file is busy (another program has it open for writing), so the servers cannot open it until that program lets go.",
                     _ => "Nothing: Windows did not let the servers open it.",
@@ -1977,7 +1977,7 @@ impl Ord for Kept {
     }
 }
 
-/// A character that would sit in a field without showing itself (review SERVE-N-6): the family's
+/// A character that would sit in a field without showing itself: the family's
 /// invisible set (`text::invisible`: controls, bidi controls, zero-width spaces, line separators,
 /// tags), every other format character (Unicode Cf: the joiners, the Arabic and Syriac marks, the
 /// interlinear annotations, the deprecated format characters, the musical and hieroglyph format

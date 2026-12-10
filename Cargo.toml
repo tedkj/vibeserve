@@ -9,7 +9,7 @@ edition = "2024"
 
 [lib]
 name = "vibeserve"
-# No doc tests (review RRAB-1): a code block in a doc comment would be a test build of its own,
+# No doc tests: a code block in a doc comment would be a test build of its own,
 # one that could bring src/net.rs in. tests/pe.rs checks this line.
 doctest = false
 

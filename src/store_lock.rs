@@ -1,4 +1,4 @@
-//! The journal lock (family rule F17). Where a window and its command-line companion both write
+//! The journal lock. Where a window and its command-line companion both write
 //! one file (a journal), every read-change-write of that file runs while the writer holds this
 //! lock, and a companion writes such a file only through `update_locked`.
 //!
@@ -15,8 +15,8 @@
 //!   opens the other's lock file and meets a sharing violation while it is held.
 //! - The lock belongs to the FILE, not to the app: a portable copy's journal on a stick and the
 //!   installed copy's journal are two files with two locks, and no name has to be derived. On a
-//!   FAT or exFAT stick (measured on FAT32) the lock works as on NTFS through the guard of shared
-//!   round 6; the window's look at a planted name reads its attributes without the tag query
+//!   FAT or exFAT stick (measured on FAT32) the lock works as on NTFS through the shared guard;
+//!   the window's look at a planted name reads its attributes without the tag query
 //!   FAT does not answer (`attributes_of`), and FAT holds no hard links to plant.
 //! - A killed holder leaves nothing to clear: Windows closes its handles and delete-on-close
 //!   removes the file (a power cut leaves a plain file, which the next `take` simply takes).
@@ -35,7 +35,7 @@
 //! on the same file) is `Busy` until the first lets go, exactly as for another process. So a store
 //! never calls itself while it holds the lock (its changes are plain functions of the value).
 //!
-//! A pending journal record names its writer (`Owner`: pid and start time, F26), so a record a
+//! A pending journal record names its writer (`Owner`: pid and start time), so a record a
 //! live program is still working on is never settled by anyone else (`Owner::gone`).
 //!
 //! The same bytes in every app whose window and companion share a journal (VibeBoot and VibePath
@@ -295,7 +295,7 @@ fn attributes_untagged(h: windows_sys::Win32::Foundation::HANDLE, code: Option<i
     (unsafe { GetFileInformationByHandleEx(h, FileBasicInfo, (&mut b as *mut FILE_BASIC_INFO).cast(), size_of::<FILE_BASIC_INFO>() as u32) } != 0).then_some(b.FileAttributes)
 }
 
-/// Who is working on a pending journal record (F26): the writing process's id and its start in
+/// Who is working on a pending journal record: the writing process's id and its start in
 /// ms since 1970 (the creation time `cli_core::process_started` reads). Optional in every record:
 /// a journal written with owners reads in an older build (unknown fields are ignored there), and
 /// one written without them reads here (no owner: written before owners were kept).
@@ -389,7 +389,7 @@ impl<E> Refused<E> {
     }
 }
 
-/// A companion's one write of the journal at `path` (F17), all of it under the lock: the file
+/// A companion's one write of the journal at `path`, all of it under the lock: the file
 /// read afresh from disk (no copy from before is trusted), `change` run on that (it chooses new
 /// ids from what it sees there, and may decline: then nothing is written), and the result put in
 /// place whole by the held folder's handle (`OwnFolder::write`: a temporary file written and

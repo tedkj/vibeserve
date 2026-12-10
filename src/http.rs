@@ -32,7 +32,7 @@ const SOFT_BYTES: usize = 4 * 1024 * 1024;
 /// At most this many refused (503) connections close softly at once; past it the oldest is
 /// closed at once.
 const SOFT_503S: usize = 64;
-/// The log's words for a peer outside the local network (SNA4).
+/// The log's words for a peer outside the local network.
 pub const OUTSIDE: &str = "refused: not on this PC's local network";
 
 // ---------- requests (pure) ----------
@@ -242,7 +242,7 @@ pub fn target_path(target: &str) -> Result<String, &'static str> {
     String::from_utf8(out).map_err(|_| "a path that is not UTF-8")
 }
 
-// ---------- who a request is for (SNA1: DNS rebinding) ----------
+// ---------- who a request is for (DNS rebinding) ----------
 
 /// This PC's own names, lower case: its NetBIOS name and DNS host name, each also as
 /// `<name>.local` (mDNS), and its full DNS name when it has a domain. Read once: Windows needs a
@@ -303,7 +303,7 @@ fn authority(target: &str) -> Option<&str> {
     Some(&rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())])
 }
 
-/// SNA1: a request that is not for this PC, in the log's words: no Host header (HTTP/1.0
+/// A request that is not for this PC, in the log's words: no Host header (HTTP/1.0
 /// included), two of them, or one (or an absolute-form target) naming another computer.
 pub fn misdirected(head: &Head, names: &[String]) -> Option<String> {
     let shown = |h: &str| crate::text::clean(&h.chars().take(100).collect::<String>());
@@ -556,17 +556,17 @@ pub fn response_head(status: u16, extra: &[(&str, String)], length: u64, keep: b
 pub struct Tuning {
     pub idle: Duration,
     pub max_connections: usize,
-    /// Connections one address may hold (IN-VibeServe-3).
+    /// Connections one address may hold.
     pub per_peer: usize,
-    /// The slowest a download or upload body may run (IN-VibeServe-3).
+    /// The slowest a download or upload body may run.
     pub pace: crate::listen::Pace,
     /// Each GET waits this long before it opens its file, deaf to the stop (tests: an open a
-    /// filter driver holds past the stop's wait, RL8-1). Zero in the app.
+    /// filter driver holds past the stop's wait). Zero in the app.
     pub hold: Duration,
     /// Each socket timeout of a download or an upload body is set this much shorter, as a
-    /// coarse timer fires one early (tests: RL9-1). Zero in the app.
+    /// coarse timer fires one early (tests). Zero in the app.
     pub early: Duration,
-    /// Whether a peer may connect (SNA4): `listen::on_lan` in the app (tests: every peer is
+    /// Whether a peer may connect: `listen::on_lan` in the app (tests: every peer is
     /// loopback, so they stand in another rule).
     pub lan: fn(std::net::IpAddr) -> bool,
 }
@@ -608,12 +608,12 @@ pub struct Server {
 impl Server {
     /// Stop, waiting at most `HALT_WAIT`: how many threads were left running (a connection in a
     /// file open that ignores the stop, or a send to a client that stopped reading; it ends when
-    /// that lets go, which may be never: see DECISIONS).
+    /// that lets go, which may be never).
     pub fn stop(self) -> usize {
         self.stop_left().count()
     }
 
-    /// Stop as stop does: the threads it left, to see when they end (RL8-1).
+    /// Stop as stop does: the threads it left, to see when they end.
     pub fn stop_left(mut self) -> crate::listen::Left {
         self.halt(crate::listen::HALT_WAIT)
     }
@@ -661,7 +661,7 @@ fn accept_loop(l: TcpListener, ready: Ready, stop: Arc<Stop>, share: Arc<Share>,
     loop {
         threads.retain(|t| !t.is_finished());
         drain_closing(&mut closing);
-        // RL8-1: on every turn, not only when no connection waits (a steady stream of them
+        // On every turn, not only when no connection waits (a steady stream of them
         // never keeps it open past its stop).
         if stop.stopped() {
             break;
@@ -669,7 +669,7 @@ fn accept_loop(l: TcpListener, ready: Ready, stop: Arc<Stop>, share: Arc<Share>,
         match l.accept() {
             Ok((s, from)) => {
                 let from = crate::listen::unmap(from);
-                // SNA4: a peer outside the local network is closed at once, unanswered, whatever
+                // A peer outside the local network is closed at once, unanswered, whatever
                 // the firewall let through.
                 if !(tuning.lan)(from.ip()) {
                     drop(s);
@@ -686,7 +686,7 @@ fn accept_loop(l: TcpListener, ready: Ready, stop: Arc<Stop>, share: Arc<Share>,
                     report.entry(Kind::Http, Entry { at: crate::host::now_filetime(), peer: from, request: "(connection)".into(), bytes: 0, result: format!("503 refused: {} connections open", tuning.max_connections), outcome: Outcome::Refused, duration: Duration::ZERO });
                     continue;
                 }
-                // IN-VibeServe-3: one address never takes every slot.
+                // One address never takes every slot.
                 let Some(slot) = peers.take(from.ip(), tuning.per_peer) else {
                     busy(s, &format!("VibeServe is busy: {} connections from your address are open.\n", tuning.per_peer), &mut closing);
                     report.entry(Kind::Http, Entry { at: crate::host::now_filetime(), peer: from, request: "(connection)".into(), bytes: 0, result: format!("503 refused: {} connections open from this address", tuning.per_peer), outcome: Outcome::Refused, duration: Duration::ZERO });
@@ -888,7 +888,7 @@ fn respond(s: &mut TcpStream, head: &Head, share: &Share, carry: &mut Vec<u8>, t
         let ok = send_simple(s, st, &format!("{}.\n", reason(st)), head.method == "HEAD", keep).is_ok();
         (st, 0, words.to_string(), outcome, keep && ok)
     };
-    // SNA1: before anything else, uploads included: a request for another name never reaches a
+    // Before anything else, uploads included: a request for another name never reaches a
     // file. The connection closes after it.
     if let Some(words) = misdirected(head, own_names()) {
         let _ = send_simple(s, 421, MISDIRECTED, head.method == "HEAD", false);
@@ -987,7 +987,7 @@ fn respond(s: &mut TcpStream, head: &Head, share: &Share, carry: &mut Vec<u8>, t
             let mut left = len;
             let mut sent = 0u64;
             let mut buf = vec![0u8; 64 * 1024];
-            // IN-VibeServe-3: the download keeps its pace; no write waits past it either.
+            // The download keeps its pace; no write waits past it either.
             let (t, pace) = (Instant::now(), tuning.pace);
             let slow = |sent: u64| format!("cut: the client was too slow ({}) after {}", pace.words(), crate::text::bytes(sent));
             while left > 0 {
@@ -1003,7 +1003,7 @@ fn respond(s: &mut TcpStream, head: &Head, share: &Share, carry: &mut Vec<u8>, t
                 let wait = pace.wait(t, sent, tuning.idle);
                 let _ = s.set_write_timeout(Some(tuning.timeout(wait)));
                 if let Err(e) = s.write_all(&buf[..n]) {
-                    // RL9-1: a timeout the deadline set is the pace's, even one that fired a
+                    // A timeout the deadline set is the pace's, even one that fired a
                     // little early (a send that timed out can't be taken up again). One the idle
                     // time set is a client that stopped reading (RSA-1), not one that closed.
                     if pace.behind(t, sent) || (timed_out(&e) && wait < tuning.idle) {
@@ -1055,7 +1055,7 @@ fn put(s: &mut TcpStream, head: &Head, req: &crate::paths::Request, share: &Shar
                 WriteError::NotAFile => 409,
                 WriteError::Invisible => 403,
                 WriteError::ExplorerActs => {
-                    // SNA3: the uploader is told why, in words.
+                    // The uploader is told why, in words.
                     let _ = send_simple(s, 403, crate::paths::EXPLORER_ACTS, false, false);
                     return (403, 0, format!("refused: {}", e.words()), Outcome::Refused, false);
                 }
@@ -1086,7 +1086,7 @@ fn put(s: &mut TcpStream, head: &Head, req: &crate::paths::Request, share: &Shar
         left -= now.len() as u64;
     }
     let mut buf = vec![0u8; 64 * 1024];
-    // IN-VibeServe-3: the body keeps its pace; no read waits past it either.
+    // The body keeps its pace; no read waits past it either.
     let (t, pace) = (Instant::now(), tuning.pace);
     let slow = |s: &mut TcpStream, got: u64| {
         let _ = send_simple(s, 408, "The upload was too slow.\n", false, false);
@@ -1107,7 +1107,7 @@ fn put(s: &mut TcpStream, head: &Head, req: &crate::paths::Request, share: &Shar
             Ok(0) => return (0, got, format!("the upload stopped after {} of {} (temp file removed)", crate::text::bytes(got), crate::text::bytes(len)), Outcome::Failed, false),
             Ok(n) => n,
             Err(_) if pace.behind(t, got) => return slow(s, got),
-            // RL9-1: a socket timeout can fire a little before the time asked (as in syslog's
+            // A socket timeout can fire a little before the time asked (as in syslog's
             // reader): one before the deadline and the idle time is waited out.
             Err(e) if timed_out(&e) && crate::listen::since(heard) < tuning.idle => continue,
             Err(_) => return (0, got, format!("the upload stalled or broke after {} (temp file removed)", crate::text::bytes(got)), Outcome::Failed, false),

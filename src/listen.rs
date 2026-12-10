@@ -267,7 +267,7 @@ pub fn set_recv_buffer(sock: &impl AsRawSocket, bytes: i32) {
 
 /// A manual-reset event that stops a server: every wait of its threads watches it. Without the
 /// event (CreateEventW failed: a handle quota, no memory) the flag alone stops it, and the waits
-/// look at the flag every `POLL` (fable-audit FA15): a failed wait on a null handle would make
+/// look at the flag every `POLL`: a failed wait on a null handle would make
 /// every loop paced by `sleep` spin, and every listener read its wait as the stop.
 pub struct Stop {
     /// Null when it could not be made.
@@ -328,7 +328,7 @@ impl Drop for Stop {
     }
 }
 
-/// Stopping a server waits at most this long for its threads (DECISIONS: "a few seconds").
+/// Stopping a server waits at most this long for its threads (a few seconds).
 pub const HALT_WAIT: Duration = Duration::from_secs(5);
 
 /// The threads a server's loop hands over when it ends (transfers, connections), for `halt`.
@@ -350,7 +350,7 @@ pub fn wait_for(t: &std::thread::JoinHandle<()>, until: Instant) -> bool {
 /// filter driver holds), is left to end on its own when that call returns, and does nothing
 /// more then (it checks the stop).
 ///
-/// Once only (RL9-3): a later halt (a server's drop after its stop) takes nothing from the
+/// Once only: a later halt (a server's drop after its stop) takes nothing from the
 /// hand-over list. What the first one left, and what a left loop hands over later, are that
 /// stop's `Left` to watch.
 pub fn halt(stop: &Stop, loops: Vec<std::thread::JoinHandle<()>>, handed: &Handed, within: Duration) -> Left {
@@ -378,7 +378,7 @@ pub fn halt(stop: &Stop, loops: Vec<std::thread::JoinHandle<()>>, handed: &Hande
     Left { threads: left, handed: handed.clone() }
 }
 
-/// The threads a stop left running (RL8-1). The sockets they hold (a listener, a transfer's or
+/// The threads a stop left running. The sockets they hold (a listener, a transfer's or
 /// a connection's) close only when they end, so a server is closed only once they have.
 pub struct Left {
     threads: Vec<std::thread::JoinHandle<()>>,
@@ -471,7 +471,7 @@ impl Ready {
         Woke::Ready
     }
 
-    /// `wait` for a stop without its event (FA15): the socket's event in slices of `POLL`, the
+    /// `wait` for a stop without its event: the socket's event in slices of `POLL`, the
     /// stop's flag between them.
     fn wait_polling(&self, stop: &Stop, timeout: Option<Duration>) -> Woke {
         let until = timeout.map(|d| Instant::now() + d);
@@ -840,7 +840,7 @@ pub fn adapters() -> Result<Vec<LocalAddr>, String> {
     Ok(out)
 }
 
-// ---------- the local network (SNA4) ----------
+// ---------- the local network ----------
 
 /// Whether `ip` is in a range that is local wherever this PC is: loopback, the RFC 1918 private
 /// ranges, IPv4 link-local (169.254/16), IPv6 link-local (fe80::/10) and unique local
@@ -931,7 +931,7 @@ pub fn on_link() -> Result<Vec<(IpAddr, u8)>, String> {
 /// judged on a read at most this old, never on an older one.
 const ON_LINK_FRESH: Duration = Duration::from_secs(2);
 
-/// SNA4: whether a peer may use the servers: a private range (`private_range`) or an on-link
+/// Whether a peer may use the servers: a private range (`private_range`) or an on-link
 /// subnet of one of this PC's adapters, read again when the last read is older than
 /// `ON_LINK_FRESH`. Adapters that cannot be read add nothing (the fail-safe side): then only the
 /// private ranges count.
@@ -992,7 +992,7 @@ pub fn since(t: Instant) -> Duration {
     Instant::now().saturating_duration_since(t)
 }
 
-// ---------- fair shares (IN-VibeServe-3) ----------
+// ---------- fair shares ----------
 
 /// The slowest a transfer may run: after `grace`, at least `min_rate` bytes a second on average
 /// since it began. A slow-drip client holds its slot only as long as it moves data.
@@ -1041,7 +1041,7 @@ pub struct Slot {
     ip: IpAddr,
 }
 
-/// Who a slot is counted against (RIN1-4): an IPv4 address as it is; an IPv6 one by its /64,
+/// Who a slot is counted against: an IPv4 address as it is; an IPv6 one by its /64,
 /// since one host can take any number of addresses in its own prefix (SLAAC, privacy and
 /// link-local addresses). An IPv4-mapped address counts as its IPv4 one.
 pub fn peer_of(ip: IpAddr) -> IpAddr {

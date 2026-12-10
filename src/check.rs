@@ -24,7 +24,7 @@ pub const RELEASE_KEY: &str = "RWRtiPHhr0TNUFN/XkthdjPMyH1O9YUG07Ge9MyAFamDUBzJ2
 /// A valid signature by anyone else is a danger.
 pub const PUBLISHER: &str = "Open Source Developer Ted Kenneth Johansen";
 /// Who issues that certificate: the issuer's common name on the shipped files. A signature that
-/// names PUBLISHER but chains to another issuer is a danger too (review X15SIG-3).
+/// names PUBLISHER but chains to another issuer is a danger too.
 pub const ISSUER: &str = "Certum Code Signing 2021 CA";
 /// The exe's name in the release list (the installer's name for it, whatever the copy is called).
 pub const EXE: &str = "VibeServe.exe";
@@ -36,7 +36,7 @@ pub const UNINSTALLER: &str = "uninstall.exe";
 pub const CLI: &str = "VibeServe-cli.exe";
 /// The most a release list (or its signature) may be.
 pub const LIST_CAP: usize = 256 * 1024;
-/// The longest the whole fetch may take, the list and its signature together (review RAB-3).
+/// The longest the whole fetch may take, the list and its signature together.
 /// WinHTTP's own timeouts bound each step; a peer or proxy that trickles bytes could still
 /// stretch the steps out, so the check's worker waits this long and no longer, and the fetcher's
 /// read loop stops at it too (`fetch_budget`).
@@ -106,7 +106,7 @@ pub enum Sig {
 /// Who signed a file, from its leaf certificate (`trust::signature`). The publisher pin compares
 /// `exact` and `issuer`, the names exactly as the certificate holds them; `name` is for showing
 /// only, cleaned, so a look-alike (a no-break space, a doubled space, an invisible mark) never
-/// passes as PUBLISHER (review X15SIG-3).
+/// passes as PUBLISHER.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signer {
     /// The certificate's display name, cleaned for showing.
@@ -150,7 +150,7 @@ pub struct Local {
     pub portable: bool,
     /// The exe at its path is another file than the one this process started from: it was
     /// updated or replaced while this window was open (the installer renames the running exe
-    /// aside, FED3; a hand swap does the same). Its files are then not this version's to compare.
+    /// aside; a hand swap does the same). Its files are then not this version's to compare.
     pub replaced: bool,
 }
 
@@ -201,7 +201,7 @@ pub fn valid_list_path(path: &str) -> bool {
 }
 
 /// An HTTP status as the fetcher takes it: 200 goes on; 404 and 410 say the list isn't
-/// published; a redirect is refused (they are off in WinHTTP too, review RAB-1); anything else
+/// published; a redirect is refused (they are off in WinHTTP too); anything else
 /// fails with its number.
 pub fn http_status(status: u32) -> Result<(), Fetched> {
     match status {
@@ -226,7 +226,7 @@ pub fn fetch_budget(len: usize, elapsed: std::time::Duration) -> Result<(), Fetc
 }
 
 /// How much the fetcher asks `WinHttpReadData` for: what has come in (`ready`), at most what its
-/// buffer holds (`room`), so network bytes never write past it (review RRAB-2).
+/// buffer holds (`room`), so network bytes never write past it.
 pub fn read_size(ready: u32, room: usize) -> u32 {
     ready.min(u32::try_from(room).unwrap_or(u32::MAX))
 }
@@ -323,7 +323,7 @@ pub fn version(v: &str) -> Option<([u64; 3], Option<&str>)> {
 }
 
 /// How `a` compares with `b` as versions: the three numbers, then a pre-release before its
-/// release, two pre-releases part by part (review RAB-6): digits by their value and before
+/// release, two pre-releases part by part: digits by their value and before
 /// words, words by their text, and the one that runs out first before the other (`beta.9` <
 /// `beta.10` < `beta.10.1` < `rc`). installer\release-list.ps1 orders them the same way. None
 /// when either isn't a version.
@@ -422,9 +422,9 @@ pub fn rows(release: &Release, local: &Local, fetched: Fetched) -> Rows {
 
 /// The rows when the exe was updated or replaced under the running one (`Local::replaced`): the
 /// files on disk are another copy's, so comparing them with this one's entry would call a
-/// healthy install damaged (FED3). Said as a replacement, never as a newer version: the same
-/// version installed again, an older one, or a portable copy swapped by hand are replacements too
-/// (RVD6). Windows' signature check of the files still runs; nothing is fetched or compared.
+/// healthy install damaged. Said as a replacement, never as a newer version: the same
+/// version installed again, an older one, or a portable copy swapped by hand are replacements too.
+/// Windows' signature check of the files still runs; nothing is fetched or compared.
 pub fn replaced_rows(release: &Release, local: &Local) -> Rows {
     Rows {
         signature: signature_row(release.publisher, &local.files),
@@ -435,7 +435,7 @@ pub fn replaced_rows(release: &Release, local: &Local) -> Rows {
 
 /// The Signature row: Windows' answer for every file, the worst first.
 pub fn signature_row(publisher: &str, files: &[File]) -> Row {
-    // A loose copy (review AF2-3): no uninstaller beside the exe, so the exe alone is judged,
+    // A loose copy: no uninstaller beside the exe, so the exe alone is judged,
     // as in a portable copy. No command line beside it: a release before it, judged as before
     // (one the list names but that is missing is the Files row's to say).
     let files: Vec<&File> = files.iter().filter(|f| !((f.name == UNINSTALLER || f.name == CLI) && f.sig == Sig::Missing)).collect();
@@ -473,7 +473,7 @@ pub fn signature_row(publisher: &str, files: &[File]) -> Row {
         names.dedup();
         return row(Dot::Warn, format!("Signed by {}: its files have different publishers.", and(&names)));
     }
-    // No "just now": a kept answer is shown again when About reopens (review RAB-7).
+    // No "just now": a kept answer is shown again when About reopens.
     row(Dot::Ok, format!("Signed by {}. Windows checked the signature.", signers[0]))
 }
 
@@ -499,7 +499,7 @@ pub fn files_row(running: &str, local: &Local, list: &List) -> Row {
             _ => {}
         }
     }
-    // A loose copy (review AF2-2): an installed exe copied out without its uninstaller. When the
+    // A loose copy: an installed exe copied out without its uninstaller. When the
     // uninstaller is all that's missing (the command line with it, when the list names one), the
     // exe alone is compared, and a match is fine; an exe that doesn't match is a danger as before.
     let loose = differ.is_empty() && (missing == [UNINSTALLER] || missing == [UNINSTALLER, CLI]);
@@ -536,7 +536,7 @@ pub fn files_row(running: &str, local: &Local, list: &List) -> Row {
     }
     match files.as_slice() {
         [one] => row(Dot::Ok, format!("{} matches release {running}.", one.name)),
-        // A loose copy whose command line is beside it and listed: both were compared (A6).
+        // A loose copy whose command line is beside it and listed: both were compared.
         [exe, _, cli] if loose && cli.hash != Hash::Missing => row(Dot::Ok, format!("{} and {} match release {running}. No uninstaller beside them, so only those two were compared.", exe.name, cli.name)),
         [exe, ..] if loose => row(Dot::Ok, format!("{} matches release {running}. No uninstaller beside it, so only the exe was compared.", exe.name)),
         [exe, _] => row(Dot::Ok, format!("Both files match release {running} ({} and the uninstaller).", exe.name)),

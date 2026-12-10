@@ -68,7 +68,7 @@ pub struct Request {
     #[serde(default)]
     pub remove_blocks: bool,
     /// The app's user (its token's SID): the rules name it, and the helper checks it against
-    /// its parent's token (R-SERVE-5: the admin who answered the prompt is not the user).
+    /// its parent's token (the admin who answered the prompt is not the user).
     #[serde(default)]
     pub user: String,
 }

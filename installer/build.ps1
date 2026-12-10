@@ -32,8 +32,8 @@ if ($Sign) {
 # a plugin, a stub. makensis reads its stubs and plugins from NSISDIR when that is set, and
 # nsisconf.nsh from NSISCONFDIR: neither may be. /NOCONFIG keeps it from reading any nsisconf.nsh
 # (its own, or one in %APPDATA%). An .nsh beside app.nsi would win over NSIS's own header of that
-# name, and one in a subfolder too (MUI2.nsh includes Pages\Directory.nsh by a relative path,
-# review RP1), so installer\ holds none at any depth, hidden ones included, and no junction or link
+# name, and one in a subfolder too (MUI2.nsh includes Pages\Directory.nsh by a relative path),
+# so installer\ holds none at any depth, hidden ones included, and no junction or link
 # to look past. Checked before cargo, and again right before makensis runs.
 $Nsis = Join-Path (Split-Path $root -Parent) "_tools\nsis-3.13"
 $makensis = "$Nsis\Bin\makensis.exe"
@@ -67,19 +67,19 @@ $version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version = "(.+)"' 
 $parts = ($version -split '[.+-]')[0..2] | ForEach-Object { [int]$_ }
 $version4 = "{0}.{1}.{2}.0" -f $parts[0], $parts[1], $parts[2]
 
-# DLL hardening (VibeLink R-LINK-3): no RUSTFLAGS that would drop the static CRT; the bundled exe
+# DLL hardening: no RUSTFLAGS that would drop the static CRT; the bundled exe
 # is checked below.
 & "$PSScriptRoot\check.ps1"
 if ($LASTEXITCODE -ne 0) { throw "the build environment would drop the DLL hardening" }
 
-# No user name or build path in the exe (installer-audit IA1): rustc writes the source path of
+# No user name or build path in the exe: rustc writes the source path of
 # every panic location into it (the dependencies' under the cargo folder, slint's generated
 # include under target\), and cl the C sources' __FILE__. Each folder is remapped to a neutral
 # prefix through --config, which cargo joins with .cargo/config.toml's rustflags (a RUSTFLAGS
 # variable would replace them, +crt-static with them); the last matching remap wins, so the
 # profile goes first. cl trims the cargo folder in the 8.3 form a C build may use (aws-lc).
 # `check.ps1 -Paths` fails the build if any such path is left. --locked: the build uses
-# Cargo.lock as committed, never a re-resolved one (IA2).
+# Cargo.lock as committed, never a re-resolved one.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
 $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { "$env:USERPROFILE\.rustup" }
 $remaps = @("$env:USERPROFILE=/home", "$cargoHome=/cargo", "$rustupHome=/rustup", "$root=/src")

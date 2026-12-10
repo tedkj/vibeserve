@@ -54,7 +54,7 @@ impl Default for ServerPrefs {
 
 /// What the window remembers between runs (prefs.json in %APPDATA%\com.tedkj.vibeserve).
 /// The servers' switches and the write toggles are not among them: every start begins with
-/// everything off (DECISIONS.md).
+/// everything off.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {

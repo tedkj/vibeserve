@@ -553,7 +553,7 @@ pub enum Need {
     BlockAll,
     /// A rule of the user's already lets it in.
     Covered,
-    /// No Private network is active: VibeServe's rule would not apply (SEC-Serve-1).
+    /// No Private network is active: VibeServe's rule would not apply.
     Public,
     Rule,
 }
@@ -575,13 +575,13 @@ pub fn need_of(read: Option<&FwRead>, exe: &Path, ports: &[(bool, u16)]) -> Need
         None => Need::Reading,
         Some(Err(e)) => Need::ReadFailed(e.clone()),
         Some(Ok((st, rules))) => {
-            // SEC-Serve-1: VibeServe shares on Private networks only, so there a rule of the
+            // VibeServe shares on Private networks only, so there a rule of the
             // user's for Private is enough; with no Private network no rule would apply.
             let private = st.active & PRIVATE != 0;
             let profiles = if private { PRIVATE } else { st.active };
             let covered = st.enabled && !st.block_all && !ports.is_empty() && ports.iter().all(|(tcp, p)| allowed_already(rules, exe, *p, if *tcp { 6 } else { 17 }, profiles));
             if !private && !covered {
-                // RIN1-3: then the servers listen on this PC only (`PC_ONLY`), whatever the
+                // Then the servers listen on this PC only (`PC_ONLY`), whatever the
                 // firewall's state, a rule left by a crash or Windows' own prompt.
                 Need::Public
             } else if !st.enabled {
@@ -618,7 +618,7 @@ impl Purpose {
     }
 }
 
-/// The Private network profile: the only one VibeServe's rules apply on (SEC-Serve-1).
+/// The Private network profile: the only one VibeServe's rules apply on.
 pub const PRIVATE: i32 = NET_FW_PROFILE2_PRIVATE;
 
 /// A rule to add: inbound, allow, this exe only, one protocol and port, the local subnet only,
@@ -647,7 +647,7 @@ impl NewRule {
             protocol: if tcp { NET_FW_IP_PROTOCOL_TCP } else { NET_FW_IP_PROTOCOL_UDP },
             port,
             remote: "LocalSubnet".into(),
-            // SEC-Serve-1 (Ted, 2026-10-28): Private networks only, never Public.
+            // Private networks only, never Public (Ted, 2026-10-28).
             profiles: PRIVATE,
         }
     }

@@ -8,7 +8,7 @@
 //! the characters Windows does not allow in names.
 //!
 //! Then the file is reached from the root folder's handle one name at a time, each opened as
-//! itself relative to the folder above it (`Root::walk`, SERVE-W-1): a junction, symlink or mount
+//! itself relative to the folder above it (`Root::walk`): a junction, symlink or mount
 //! point is read, never followed by Windows, and only a target inside the root is walked on, so
 //! one that leads out (another drive, `\\host\share`) is refused before anything there is
 //! touched. The opened file's own final path (`GetFinalPathNameByHandleW`) must still lie inside
@@ -255,7 +255,7 @@ fn components(p: &[u16]) -> Vec<&[u16]> {
 }
 
 /// A final path (`\\?\C:\`, `\\?\UNC\server\share`, `\\?\Volume{…}\`) that names a whole
-/// volume or a whole network share: never a root (SEC-Serve-1). Pure.
+/// volume or a whole network share: never a root. Pure.
 pub fn volume_root(fin: &[u16]) -> bool {
     let s = String::from_utf16_lossy(fin).replace('/', "\\");
     let (unc, rest) = match s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\\.\")) {
@@ -330,7 +330,7 @@ fn spelled_final(p: &Path) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// How a root relates to a user's profile folder (SEC-Serve-1, RIN1-1).
+/// How a root relates to a user's profile folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Holds {
     /// The root is the profile folder.
@@ -342,7 +342,7 @@ enum Holds {
 /// Whether the root (its final path `fin`, its identity `id`) is the profile folder `p` or a
 /// folder `p` lies inside. Judged on final paths, and by identity for `p` and every folder above
 /// it up to its volume, so no other path to them (a share of this PC, `\\localhost\C$\Users`, a
-/// mapped drive to one) is taken for a different folder (RIN1-2).
+/// mapped drive to one) is taken for a different folder.
 fn holds_profile(fin: &[u16], id: Option<crate::helper::FileIdent>, p: &Path) -> Option<Holds> {
     use std::os::windows::ffi::OsStrExt;
     let units: Vec<u16> = p.as_os_str().encode_wide().collect();
@@ -389,7 +389,7 @@ pub enum RootError {
     NotRead(String),
     /// A file, not a folder.
     File,
-    /// A whole drive or network share (SEC-Serve-1).
+    /// A whole drive or network share.
     WholeDrive,
     /// A user's profile folder.
     Profile,
@@ -454,14 +454,14 @@ impl Root {
         if info.attributes & DIRECTORY == 0 {
             return Err(RootError::File);
         }
-        // SEC-Serve-1 (Ted, 2026-10-28): never a whole drive or share, never the profile itself.
+        // Never a whole drive or share, never the profile itself (Ted, 2026-10-28).
         // Judged by where the handle really is (Windows resolves junctions, symlinks, subst
         // drives, 8.3 names, case, `.`, `..` and separators), never by the spelling.
         let fin = final_path(&dir).map_err(|e| RootError::NotRead(e.to_string()))?;
         if volume_root(&fin) || at_volume_root(&dir) {
             return Err(RootError::WholeDrive);
         }
-        // Never a user's profile folder, nor a folder one lies inside (`C:\Users`): RIN1-1/2.
+        // Never a user's profile folder, nor a folder one lies inside (`C:\Users`).
         let id = handle_id(&dir);
         for p in profiles {
             match holds_profile(&fin, id, p) {
@@ -499,7 +499,7 @@ impl Root {
         t
     }
 
-    /// SERVE-W-1: the file or folder `parts` names under the root (`root`, its final path), reached
+    /// The file or folder `parts` names under the root (`root`, its final path), reached
     /// one step at a time, each step opened as itself relative to the folder above it (never a
     /// path from the drive, so Windows follows nothing on the way; a step that is not the last is
     /// opened for its attributes only, so a folder held by another program or one whose listing
@@ -516,7 +516,7 @@ impl Root {
     /// placeholder or anything else a filter keeps is read the ordinary way and a name swapped for
     /// a link meanwhile is never what is opened. The two handles must name the same file.
     ///
-    /// ON A SHARE (a root `\\?\UNC\...`, review round 3): an open "through a handle" goes to the
+    /// ON A SHARE (a root `\\?\UNC\...`): an open "through a handle" goes to the
     /// server by NAME (measured on the loopback share: after the name was swapped for a junction,
     /// the empty-name reopen landed in the junction's target), so there nothing is reopened
     /// without the reparse flag: a folder is served through the very handle that judged it, a file
@@ -652,12 +652,12 @@ impl Root {
         if req.dir {
             return Err(WriteError::NotAFile);
         }
-        // IN-VibeServe-1: a name that hides characters (a bidi override faking the extension)
+        // A name that hides characters (a bidi override faking the extension)
         // is never made.
         if req.parts.iter().any(|p| p.chars().any(crate::text::invisible)) {
             return Err(WriteError::Invisible);
         }
-        // SNA3: nothing Explorer acts on just by showing the folder.
+        // Nothing Explorer acts on just by showing the folder.
         if explorer_acts_on(name) {
             return Err(WriteError::ExplorerActs);
         }
@@ -696,12 +696,12 @@ impl Root {
         // lets only delete access in, rename and delete go through the other, with delete access
         // only, which lets only the first one's writes in. One handle could not do both: while a
         // handle with delete access is open, NTFS lets no other stream of the file be opened, and
-        // the Mark of the Web is one (SNA3), written between the two opens.
+        // the Mark of the Web is one, written between the two opens.
         // Made new inside the held folder, by its handle: on this PC's volumes never a path again;
         // on a share the redirector sends the folder's path with the name, so it is proved below
         // (`Upload::proved`) before a byte is written, as are the mark and the second handle.
         let file = nt_rel(&parent, &temp_name, 0x4000_0000 /* GENERIC_WRITE */ | FILE_READ_ATTRIBUTES, 0x4 /* share delete */, FILE_CREATE_DISPOSITION, FILE_NON_DIRECTORY).map_err(WriteError::Miss)?;
-        // SNA3: marked before a byte comes; a mark that failed takes the temp with it (the
+        // Marked before a byte comes; a mark that failed takes the temp with it (the
         // Upload's Drop, below).
         let marked = mark_from_elsewhere(&temp_name, &parent);
         let Some(del) = reopen(&file, 0x0001_0000 /* DELETE */ | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0x2 /* share write */, if on_close { FILE_FLAG_DELETE_ON_CLOSE } else { 0 }) else {
@@ -721,7 +721,7 @@ impl Root {
         // target): before a byte is written the temp must be where it was asked for, and both
         // handles the one file; else the upload is refused, and dropping it deletes what `del`
         // holds through its own handle (a stray only `file` holds, with no right to delete,
-        // stays: review round 4).
+        // stays).
         up.proved()?;
         Ok(up)
     }
@@ -798,7 +798,7 @@ const FILE_NON_DIRECTORY: u32 = 0x40;
 /// `FILE_FLAG_BACKUP_SEMANTICS` asks (a folder opens too), with `options` added. The name is one
 /// the validator passed (or that name with a `:stream`); it never holds a separator. An 8.3 alias
 /// opens its entry, as a path did. ON A SHARE the redirector sends the folder's PATH with the name
-/// (measured, review round 4): a held folder renamed on the server and a junction put at its name
+/// (measured): a held folder renamed on the server and a junction put at its name
 /// sends the open into the junction's target. The walk opens every step as itself there (a link
 /// met is refused, never followed); an upload proves where its temp landed (`temp_proved`).
 fn nt_rel(dir: &File, name: &str, access: u32, share: u32, disposition: u32, options: u32) -> Result<File, Miss> {
@@ -905,7 +905,7 @@ fn mounted_inside(root: &[u16], v: &[u16]) -> Result<(File, Vec<u16>), Miss> {
 /// drive's root, and a step that is not there is `NotFound` (a dangling link, as before); anything
 /// else (it is there, a link on the way, another computer, an answer that is no "not there") is
 /// `Outside`. A target that is there, reached with no link on the way, and whose real final path
-/// lies inside the root (an 8.3 spelling of a folder in it, review round 3) is the names below the
+/// lies inside the root (an 8.3 spelling of a folder in it) is the names below the
 /// root to walk on (`Ok`). Called only for a root on this PC: a server's link is never looked for
 /// here.
 fn outside_or_inside(root: &[u16], t: &[u16]) -> Result<Vec<String>, Miss> {
@@ -951,13 +951,13 @@ fn under(root: &[u16], target: &[u16]) -> Result<Vec<String>, Miss> {
         .collect()
 }
 
-/// What an uploader is told when the name is one Explorer acts on (SNA3).
+/// What an uploader is told when the name is one Explorer acts on.
 pub const EXPLORER_ACTS: &str = "VibeServe doesn't take shortcuts, .url, .website, .pif, .scf, .library-ms, .searchConnector-ms or desktop.ini files: Windows acts on them just by showing the folder they are in.\n";
 
-/// SNA3: names Windows Explorer acts on just by showing their folder: it reads them for an icon,
+/// Names Windows Explorer acts on just by showing their folder: it reads them for an icon,
 /// a location or the folder's look, and can reach out to another computer while doing it (and
 /// send it the user's Windows sign-in hash). `.website` and `.pif` are shortcut types too, whose
-/// icon location Explorer reads like a `.url`'s (rev-wave2 RW2). Upper-cased as Windows compares
+/// icon location Explorer reads like a `.url`'s. Upper-cased as Windows compares
 /// names, so `ſ` counts as `s`. Pure.
 pub fn explorer_acts_on(name: &str) -> bool {
     let n = name.to_uppercase();
@@ -967,7 +967,7 @@ pub fn explorer_acts_on(name: &str) -> bool {
 /// The Mark of the Web: the Internet zone, as a browser marks a download.
 const ZONE_MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 
-/// SNA3: mark a new upload (its temp file, before the rename, which keeps the stream) as coming
+/// Mark a new upload (its temp file, before the rename, which keeps the stream) as coming
 /// from another computer: a `Zone.Identifier` stream with ZoneId=3, so SmartScreen, Office's
 /// Protected View and Windows' "open file" warning treat it as they treat a download. A volume
 /// without named streams (FAT, exFAT) cannot hold the mark: there the file is taken unmarked, as a
@@ -1139,7 +1139,7 @@ struct FsFullSize {
 
 /// Free bytes available to this user on the volume of the folder `dir` holds, asked through that
 /// handle (`NtQueryVolumeInformationFile`, FileFsFullSizeInformation: the caller's share, quotas
-/// counted, as `GetDiskFreeSpaceExW` gives it), never by a path (review round 3).
+/// counted, as `GetDiskFreeSpaceExW` gives it), never by a path.
 pub fn free_space_of(dir: &File) -> Option<u64> {
     use windows_sys::Wdk::Storage::FileSystem::{FileFsFullSizeInformation, NtQueryVolumeInformationFile};
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -1261,9 +1261,9 @@ pub enum WriteError {
     /// It would leave less than the minimum free.
     DiskFull,
     /// The name has a character that does not show (a bidi override, a zero-width space): it
-    /// could fake its extension in Explorer and the listing (IN-VibeServe-1).
+    /// could fake its extension in Explorer and the listing.
     Invisible,
-    /// A kind of file Explorer acts on just by showing its folder (SNA3).
+    /// A kind of file Explorer acts on just by showing its folder.
     ExplorerActs,
     Miss(Miss),
 }
@@ -1308,7 +1308,7 @@ impl Upload {
         &self.name
     }
 
-    /// On a share (review round 4): the temp is where it was asked for and both handles are the
+    /// On a share: the temp is where it was asked for and both handles are the
     /// one file (`temp_proved`); on this PC's volumes nothing went by name, nothing to prove.
     fn proved(&self) -> Result<(), WriteError> {
         match (self.file.as_ref(), self.del.as_ref()) {
@@ -1351,7 +1351,7 @@ impl Upload {
             Err(e) => return Err(WriteError::Miss(miss_of(&e))),
         }
         // On a share: the file about to be renamed is still the one written, where it was asked
-        // for (review round 4).
+        // for.
         self.proved()?;
         let Some(del) = self.del.as_ref() else { return Err(WriteError::Miss(Miss::Io("already closed".into()))) };
         // Renamed by handle into the held folder (the shared guard's `rename_into`, never over

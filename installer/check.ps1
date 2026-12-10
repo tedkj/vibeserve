@@ -1,5 +1,5 @@
-# The LINK-1 guards for the exe that ships (from VibeLink's R-LINK-3 and VibePerf's R-PERF-2; every
-# app made from this template carries the same file), and the no-build-path check (IA1); build.ps1
+# The DLL-loading guards for the exe that ships (from VibeLink and VibePerf; every
+# app made from this template carries the same file), and the no-build-path check; build.ps1
 # runs all three, tests/pe.rs tests all three.
 #   check.ps1           the build environment, the variables that reach rustc or the linker:
 #                       RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS (set, even empty, they replace
@@ -13,7 +13,7 @@
 #   check.ps1 -Exe <p>  the exe: DependentLoadFlags 0x800 in its load config, and every imported
 #                       DLL (import and delay-load tables) in System32 or an API set, no C/C++
 #                       runtime: no redistributable, no dynamic UCRT (ucrtbase, api-ms-win-crt-*).
-#   check.ps1 -Paths <p> the file holds no build path or user name (installer-audit IA1): not the
+#   check.ps1 -Paths <p> the file holds no build path or user name: not the
 #                       user's profile folder, `\<user name>\` or `/<user name>/`, `C:\Users\` or
 #                       `C:\Projects`, as UTF-8 or UTF-16, in any case. build.ps1's remaps keep
 #                       them out of the release exe; a debug build has them.
