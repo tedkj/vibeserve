@@ -4579,7 +4579,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibeserve"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "embed-resource",
  "i-slint-backend-testing",
@@ -4596,6 +4596,7 @@ dependencies = [
 [[package]]
 name = "vibeware-cli"
 version = "0.1.0"
+source = "git+https://github.com/tedkj/vibeware-cli?rev=a9bdcd9a4a732d18f990930d1c71dce21ea2d20d#a9bdcd9a4a732d18f990930d1c71dce21ea2d20d"
 dependencies = [
  "serde",
  "serde_json",
