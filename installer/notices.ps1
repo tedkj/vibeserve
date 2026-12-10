@@ -30,7 +30,9 @@ $m = $json | ConvertFrom-Json -AsHashtable
 $linked = @{}
 foreach ($line in $tree) { if ($line -match '^(\S+) v(\S+)') { $linked["$($Matches[1]) $($Matches[2])"] = $true } }
 $own = @($m.workspace_members)
-$shipped = @($m.packages | Where-Object { $linked.ContainsKey("$($_.name) $($_.version)") -and $own -notcontains $_.id } | Sort-Object { $_.name }, { $_.version })
+# vibeware-cli is VibeWare's own shared library, under the same licence as this app (LICENSE covers
+# it too): left out like the app's own crate.
+$shipped = @($m.packages | Where-Object { $linked.ContainsKey("$($_.name) $($_.version)") -and $own -notcontains $_.id -and $_.name -ne "vibeware-cli" } | Sort-Object { $_.name }, { $_.version })
 if ($shipped.Count -lt 100) { throw "only $($shipped.Count) crates found: cargo tree's output changed?" }
 
 $namePattern = '^(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|UNLICENSE)([-_.].*)?$'
