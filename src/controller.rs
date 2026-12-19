@@ -2600,7 +2600,11 @@ impl App {
         ui.set_detail(detail);
         let running = self.slot(Kind::Syslog, |sl| sl.running());
         let port = self.slot(Kind::Syslog, |sl| sl.port.unwrap_or(514));
-        ui.set_syslog_empty(s(if st.held() > 0 {
+        // Paused on an empty view: what arrived since waits for Resume; no filter hides it.
+        ui.set_syslog_empty(s(if st.paused() && st.new_while_paused > 0 {
+            let n = st.new_while_paused;
+            format!("Paused: {} new message{} {}. Resume to see {}.", crate::text::thousands(n), if n == 1 { "" } else { "s" }, if n == 1 { "waits" } else { "wait" }, if n == 1 { "it" } else { "them" })
+        } else if st.held() > 0 {
             "No message matches the filter.".to_string()
         } else if running {
             format!("Listening. Point devices here, port {port} (Cisco: logging host <this PC's address>).")
