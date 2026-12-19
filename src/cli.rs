@@ -172,7 +172,7 @@ const SYSLOG: Cmd = Cmd {
     ],
     examples: &["syslog", "syslog --since 22:00 --severity warning --source 10.0.0.1", "syslog --day 2026-11-23 --match LINK-3-UPDOWN --limit 200", "syslog --since 2h --full --out syslog.json", "syslog --since 7d --max 30s"],
     not_together: &[&["--day", "--since"]],
-    result: "summary (counts, times, severities and source addresses only: never a host name or a word from a message), folder, to_file (Log to file is on in the window), range { from (the first moment asked, local RFC 3339; null with --day), day (with --day) }, files_read [ { day, file, bytes_read, partial } ], files_read_total, files_skipped [ { file, why } ], files_skipped_total (each list at most 40), messages_in_range, matched, by_severity { emerg .. debug: counts of the matched }, sources [ { source, messages, udp, tcp } ] (the most frequent 20 of the matched), sources_total (distinct source addresses), sources_uncounted (messages from addresses past the first 4096, counted together: spoofed UDP sources have no end), rows [ { first, last, count, source, transport, spoofable, facility, severity, device_time, host, app, procid, msgid, sd, message, cut [ the fields that were cut ], escaped (an invisible character in a field is written as \\u{hex}), lossy (only when a line was not UTF-8) } ], rows_total, more, left_out_for_size (rows past the text budget), unreadable_lines (lines not in the window's form), torn_lines (a last line still being written), read_bytes, covered_from and covered_to (with partial: the oldest and the newest time read). A row's count is how many messages in a row that source sent with the same text (other sources' messages may come between); first and last are when the window received the first and the last of them, device_time is the first one's. spoofable: true for UDP, whose source address any sender can forge. Text fields are given exactly as the window stored them (control characters as \\xNN, never decoded) and are whatever the sender typed; an invisible character the window stored as it came (bidi controls, zero-width and other format characters, line separators, fillers) is written as \\u{hex}, escaped: true on its row: nothing dropped, nothing decoded. Past 2 GiB read the command stops: error partial, state read_cap, the result kept; past --max (110 s by default) too: error partial, state time_limit, the rows read so far kept.",
+    result: "summary (counts, times, severities and source addresses only: never a host name or a word from a message), folder, to_file (Log to file is on in the window), settings (prefs.json read, missing, damaged or unreadable, as status gives it: the last two read the window's default log folder, and the summary says so), log_state (ok, or none: the folder is not made yet), range { from (the first moment asked, local RFC 3339; null with --day), day (with --day) }, files_read [ { day, file, bytes_read, partial } ], files_read_total, files_skipped [ { file, why } ], files_skipped_total (each list at most 40), messages_in_range, matched, by_severity { emerg .. debug: counts of the matched }, sources [ { source, messages, udp, tcp } ] (the most frequent 20 of the matched), sources_total (distinct source addresses), sources_uncounted (messages from addresses past the first 4096, counted together: spoofed UDP sources have no end), rows [ { first, last, count, source, transport, spoofable, facility, severity, device_time, host, app, procid, msgid, sd, message, cut [ the fields that were cut ], escaped (an invisible character in a field is written as \\u{hex}), lossy (only when a line was not UTF-8) } ], rows_total, more, left_out_for_size (rows past the text budget), unreadable_lines (lines not in the window's form), torn_lines (a last line still being written), read_bytes, covered_from and covered_to (with partial: the oldest and the newest time read). A row's count is how many messages in a row that source sent with the same text (other sources' messages may come between); first and last are when the window received the first and the last of them, device_time is the first one's. spoofable: true for UDP, whose source address any sender can forge. Text fields are given exactly as the window stored them (control characters as \\xNN, never decoded) and are whatever the sender typed; an invisible character the window stored as it came (bidi controls, zero-width and other format characters, line separators, fillers) is written as \\u{hex}, escaped: true on its row: nothing dropped, nothing decoded. Past 2 GiB read the command stops: error partial, state read_cap, the result kept; past --max (110 s by default) too: error partial, state time_limit, the rows read so far kept. A log folder that cannot be read as it is (any log_state of status but ok and none) is refused: state log_folder_refused, that log_state word in detail, nothing read.",
     values: &[("transport", TRANSPORT_VALUES), ("severity", &syslog::SEVERITIES), ("facility", &syslog::FACILITIES), ("why", SKIP_VALUES)],
     ..Cmd::EMPTY
 };
@@ -2316,8 +2316,14 @@ fn minutes(t: &str) -> String {
 }
 
 fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J> {
-    let (prefs, _) = read_prefs(s);
+    let (prefs, settings) = read_prefs(s);
     let log = log_view(&prefs, s);
+    // A log folder that could not be looked at as it is (unreadable now, a link, not a folder, on
+    // a server not known, ...) is said, never answered as an empty log: status gives the same word
+    // as log.state.
+    if !matches!(log.state, "ok" | "none") {
+        return Outcome::fail(Failure::refused(format!("The log folder could not be read as it is ({}), so no syslog file was read.", log.state), "log_folder_refused").with_detail(log.state).with_path(Path::new(&log.folder)));
+    }
     let limit = call.parsed().number("--limit").map_or(50, |n| usize::try_from(n).unwrap_or(1000));
     let (since_text, day): (Option<String>, Option<i64>) = match &q.from {
         From::Day(d) => (None, Some(*d)),
@@ -2535,6 +2541,9 @@ fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J>
             listed,
         )
     };
+    if !matches!(settings, "read" | "missing") {
+        sum.push_str(" The settings file could not be used, so the window's default log folder was read.");
+    }
     if t.timed_out {
         let span = match (&t.covered_from, &t.covered_to) {
             (Some(a), Some(b)) => format!(", from {} to {}", minutes(a), minutes(b)),
@@ -2550,6 +2559,8 @@ fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J>
         vec![
             ("folder", J::from(log.folder.clone())),
             ("to_file", J::from(log.to_file)),
+            ("settings", J::from(settings)),
+            ("log_state", J::from(log.state)),
             ("range", obj! { "from" => since_text.as_deref().and_then(stamp_rfc3339), "day" => day.map(day_text) }),
             ("files_read", J::Arr(files_read)),
             ("files_read_total", J::from(files_read_total)),
