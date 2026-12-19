@@ -928,6 +928,7 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
         return doc;
     }
     let now = (s.now_ms)();
+    let linked = s.portable.as_deref().filter(|d| crate::portable::data_root_is_link(d));
     let prepare = |p: &core::Parsed| {
         // Live checks only: a panic on purpose, to see the hook answer (pe.rs). Never in a shipped
         // build.
@@ -951,6 +952,10 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
         prepare(p, now)
     };
     core::execute(&APP, args, &world, prepare, |l: Line, call: &Call| match l {
+        // A portable copy whose VibeServe-data is a link, or has a link as its config or local
+        // folder: every command that reads or writes those folders is refused, naming the link
+        // (an --out the rules refuse was refused before this, as always).
+        Line::Status | Line::Path(_) | Line::Syslog(_) | Line::Settings { .. } if let Some(dir) = linked => Outcome::fail(data_link_refusal(dir, "read or written")),
         // status answers without the settings (the window's defaults, nothing of its own folders
         // opened): what Windows' own tables say is still worth having.
         Line::Status if own_off_pc => Outcome::ok(status_cmd(s, call, true)),
@@ -1612,6 +1617,15 @@ fn judge_setting(key: &str, value: &str, s: &Services) -> Result<Val, Failure> {
     }
 }
 
+/// The refusal for a portable copy whose `VibeServe-data`, or its `config` or `local`, is a link
+/// (`portable::data_link`): the folder that is the link, named as it sits beside the exe
+/// (`VibeServe-data\config`), with its full path.
+fn data_link_refusal(dir: &Path, what: &str) -> Failure {
+    let link = crate::portable::data_link(dir).unwrap_or_else(|| dir.join(crate::portable::DATA));
+    let named = link.strip_prefix(dir).unwrap_or(&link).display().to_string();
+    Failure::refused(format!("{named} beside the exe leads elsewhere through a link, which the command line never follows, so nothing was {what}."), "link").with_path(&link)
+}
+
 /// One change of prefs.json, as `store_lock::update_locked` makes it (the family's lock taken,
 /// waited for 5 s; the file read afresh by the held folder's handle, capped; the change; the
 /// result written whole by that handle, a temporary file then a rename), with the one thing the
@@ -1627,7 +1641,7 @@ fn change_prefs<T>(s: &Services, change: impl FnOnce(&mut crate::Prefs) -> Resul
     if let Some(dir) = &s.portable {
         let _ = crate::portable::make_data_root(dir);
         if crate::portable::data_root_is_link(dir) {
-            return Err(Failure::refused("VibeServe-data beside the exe leads elsewhere through a link, which the command line never follows, so nothing was written.", "link").with_path(&dir.join(crate::portable::DATA)));
+            return Err(data_link_refusal(dir, "written"));
         }
     }
     let held = crate::store_lock::take(&s.paths.config, "prefs.json", crate::store_lock::COMPANION_WAIT).map_err(|e| match e {

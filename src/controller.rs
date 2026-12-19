@@ -836,7 +836,7 @@ impl App {
         match &app.svc.mode {
             Mode::Installed => {}
             Mode::Portable { dir } => ui.set_portable_tip(s(format!("Settings and syslog files are kept in {}. {PORTABLE_TRACE}", data(dir)))),
-            Mode::ReadOnly { dir } => ui.set_portable_tip(s(format!("{} cannot be written: settings are kept until VibeServe closes. {PORTABLE_TRACE}", data(dir)))),
+            Mode::ReadOnly { dir } => ui.set_portable_tip(s(format!("{} cannot be written, or leads elsewhere through a link: settings are kept until VibeServe closes. {PORTABLE_TRACE}", data(dir)))),
         }
         ui.set_syslog_rows(ModelRc::from(app.syslog.borrow().model.clone()));
         ui.set_tftp_log(ModelRc::from(app.logs[0].clone()));
