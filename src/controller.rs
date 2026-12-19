@@ -1266,6 +1266,14 @@ impl App {
             sl.on = on;
             matches!(sl.phase, Phase::Stopping)
         });
+        if on && Self::needs_root(k) {
+            // A root that failed to open is tried again: a stick plugged in since, or a share
+            // that answers now.
+            let mut r = self.root.borrow_mut();
+            if r.open.is_none() && !r.opening {
+                r.error = None;
+            }
+        }
         if on {
             if !stopping {
                 self.slot(k, |sl| sl.phase = Phase::Waiting("Starting…"));
@@ -1647,33 +1655,43 @@ impl App {
 
     fn set_root(&self, path: PathBuf) {
         let is_default = path == self.svc.paths.default_root;
-        let changed = {
+        // The same folder named again is opened again: one that was not there, or that went
+        // away and came back (a stick put back in, a share that answers again), is tried once
+        // more. Only a changed one is saved.
+        let (changed, was) = {
             let mut r = self.root.borrow_mut();
             let changed = r.path != path;
-            if changed {
-                r.path = path.clone();
-                r.is_default = is_default;
-                r.open = None;
-                r.error = None;
-                r.opening = false;
-                r.epoch += 1;
-            }
-            changed
+            r.path = path.clone();
+            r.is_default = is_default;
+            r.open = None;
+            let was = r.error.take();
+            r.opening = false;
+            r.epoch += 1;
+            (changed, was)
         };
         if let Some(ui) = self.ui() {
             ui.set_root_text(s(crate::text::clean_path(&path)));
         }
-        if !changed {
-            return;
-        }
-        let saved = if is_default { Some(None) } else { path.to_str().map(|p| Some(crate::portable::keep_root(p, self.svc.drive))) };
-        match saved {
-            Some(v) => self.save_prefs(move |p| p.root = v.clone()),
-            None => self.toast("This folder's name cannot be remembered (it is not valid Unicode): it is used now, and the default next time.", ToastKind::Info, None),
+        if changed {
+            let saved = if is_default { Some(None) } else { path.to_str().map(|p| Some(crate::portable::keep_root(p, self.svc.drive))) };
+            match saved {
+                Some(v) => self.save_prefs(move |p| p.root = v.clone()),
+                None => self.toast("This folder's name cannot be remembered (it is not valid Unicode): it is used now, and the default next time.", ToastKind::Info, None),
+            }
         }
         let busy = KINDS.iter().any(|&k| Self::needs_root(k) && self.slot(k, |sl| sl.on));
         if busy {
-            // Served from the new root as soon as it is open; until then requests are refused.
+            // A server that failed on the root's last error waits for this open instead.
+            if let Some(was) = was {
+                for k in [Kind::Tftp, Kind::Http] {
+                    self.slot(k, |sl| {
+                        if sl.on && matches!(&sl.phase, Phase::Failed(w, None) if *w == was) {
+                            sl.phase = Phase::Waiting("Opening the root folder…");
+                        }
+                    });
+                }
+            }
+            // Served from the root as soon as it is open; until then requests are refused.
             self.tftp_share.set_root(None);
             self.http_share.set_root(None);
             self.open_root();
