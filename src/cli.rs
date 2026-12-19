@@ -135,7 +135,7 @@ const STATUS: Cmd = Cmd {
         core::private("Show global IPv6 addresses whole (the window's saved address to listen on, and the addresses that hold its ports). Without it they are masked by the family's rule: the provider's first 32 bits kept, the rest x."),
     ],
     examples: &["status", "status --limit 7 --out status.json", "status --private"],
-    result: "summary (counts and words only: whether the window runs, which servers it serves on what, the firewall's reach for each, whether the root can be served, how many syslog files; never a path or a name), settings (prefs.json read, missing, damaged or unreadable: missing, damaged and unreadable are all the window's defaults, as the window itself then uses them), window { exe (VibeServe.exe beside this exe, whose processes and firewall rules count: null when it is not there), running (null: the process list could not be read, or none was found while one of its name was not checked), processes [ { pid, started } ], not_checked (processes of its name whose image was not opened to check it: one run from a share or a device, or with a link at or on the way to it; never counted as the window) }, servers [ { server (tftp, syslog or http), port, bind (the address saved in the window: all, or one address; a global IPv6 address masked without --private), protocols [ udp | tcp ], serving (one of the window's processes holds the port now), listening, held_by [ { protocol, pid, process, address, window } ] (every process holding the port, the window's or another program's; a global IPv6 address masked without --private), held_by_total, reach (what Windows Firewall lets in for the window's exe on this server's ports, the window's own words as codes), rule_active (an enabled rule VibeServe added for this port, whose window still runs) } ], firewall { read, error (why not, Windows' words; null when read), enabled, block_all, profiles [ Domain | Private | Public ], private, vibeserve_rules [ { protocol, ports, enabled, private_only, owner_running } ], stale_rules (VibeServe's rules whose window is gone: a crash left them), block_rules (inbound block rules for the window's exe, which beat every allow rule) }, root { path, saved (false: the default, %USERPROFILE%\\VibeServe), on_share (a network share, or a drive letter mapped to one), state (root_state_values), detail (Windows' words for unreadable) }, log { to_file (Log to file is on in the window: it writes only while syslog runs), folder, saved (false: the app's own folder), on_share, state (log_state_values), files [ { day, file, bytes, modified, online_only } ], files_total, more, links_skipped, names_skipped (files named like a day file whose date does not exist or is after tomorrow: none the window wrote, never read) }, withheld (global_ipv6, without --private).",
+    result: "summary (counts and words only: whether the window runs, which servers it serves on what, the firewall's reach for each, whether the root can be served, how many syslog files; never a path or a name), settings (prefs.json read, missing, damaged or unreadable: missing, damaged and unreadable are all the window's defaults, as the window itself then uses them), window { exe (VibeServe.exe beside this exe, whose processes and firewall rules count: null when it is not there), running (null: the process list could not be read, or none was found while one of its name was not checked), processes [ { pid, started } ], not_checked (processes of its name whose image was not opened to check it: one run from a share or a device, or with a link at or on the way to it; never counted as the window), other_ports [ { protocol, port, address } ] (ports the window's processes hold that its saved settings do not name: a port changed after it started, which it keeps until it starts again, or a TFTP transfer's own port; null when Windows' tables could not be read), other_ports_total }, servers [ { server (tftp, syslog or http), port, bind (the address saved in the window: all, or one address; a global IPv6 address masked without --private), protocols [ udp | tcp ], serving (one of the window's processes holds the port now), listening, held_by [ { protocol, pid, process, address, window } ] (every process holding the port, the window's or another program's; a global IPv6 address masked without --private), held_by_total, reach (what Windows Firewall lets in for the window's exe on this server's ports, the window's own words as codes), rule_active (an enabled rule VibeServe added for this port, whose window still runs) } ], firewall { read, error (why not, Windows' words; null when read), enabled, block_all, profiles [ Domain | Private | Public ], private, vibeserve_rules [ { protocol, ports, enabled, private_only, owner_running } ], stale_rules (VibeServe's rules whose window is gone: a crash left them), block_rules (inbound block rules for the window's exe, which beat every allow rule) }, root { path, saved (false: the default, %USERPROFILE%\\VibeServe), on_share (a network share, or a drive letter mapped to one), state (root_state_values), detail (Windows' words for unreadable) }, log { to_file (Log to file is on in the window: it writes only while syslog runs), folder, saved (false: the app's own folder), on_share, state (log_state_values), files [ { day, file, bytes, modified, online_only } ], files_total, more, links_skipped, names_skipped (files named like a day file whose date does not exist or is after tomorrow: none the window wrote, never read) }, withheld (global_ipv6, without --private).",
     values: &[("reach", REACH_VALUES), ("listening", LISTENING_VALUES), ("settings", SETTINGS_VALUES), ("root_state", ROOT_VALUES), ("log_state", LOG_VALUES)],
     ..Cmd::EMPTY
 };
@@ -263,6 +263,9 @@ pub trait System {
     fn processes_of(&self, exe: &Path) -> Option<Procs>;
     /// Who holds `port` (TCP listening, or UDP), on which local address (`listen::listeners`).
     fn listeners(&self, tcp: bool, port: u16) -> Option<Vec<(u32, IpAddr)>>;
+    /// Every port the processes `pids` hold (TCP listening, or UDP), on which local address
+    /// (`listen::ports_of`).
+    fn ports_of(&self, tcp: bool, pids: &[u32]) -> Option<Vec<(u16, IpAddr)>>;
     /// A process's exe file name, cleaned; empty when Windows would not say.
     fn process_name(&self, pid: u32) -> String;
     /// Windows Firewall's state and every rule (COM, read only).
@@ -294,6 +297,9 @@ impl System for Windows {
     }
     fn listeners(&self, tcp: bool, port: u16) -> Option<Vec<(u32, IpAddr)>> {
         crate::listen::listeners(tcp, port)
+    }
+    fn ports_of(&self, tcp: bool, pids: &[u32]) -> Option<Vec<(u16, IpAddr)>> {
+        crate::listen::ports_of(tcp, pids)
     }
     fn process_name(&self, pid: u32) -> String {
         crate::listen::process_name(pid)
@@ -1398,9 +1404,11 @@ fn status_cmd(s: &Services, call: &Call, off_pc: bool) -> J {
     let mut servers = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut reaches: Vec<String> = Vec::new();
+    let mut saved_ports: Vec<(bool, u16)> = Vec::new();
     for (kind, key, name) in KINDS {
         let sp = prefs.server(kind);
         let ports = firewall::ports_for(kind, Some(sp.port), prefs.syslog_udp, prefs.syslog_tcp);
+        saved_ports.extend(&ports);
         let mut held = Vec::new();
         for &(tcp, port) in &ports {
             for (pid, addr) in s.sys.listeners(tcp, port).unwrap_or_default() {
@@ -1443,6 +1451,33 @@ fn status_cmd(s: &Services, call: &Call, off_pc: bool) -> J {
             "held_by" => held_by, "held_by_total" => held_total, "reach" => reach, "rule_active" => rule_active,
         });
     }
+    // The ports the window holds that its saved settings do not name: a port changed with
+    // `settings set` (or in another window) after it started, which it keeps until it starts again.
+    // From Windows' own tables, so the summary never says it serves nothing while it still does.
+    let other: Option<Vec<(bool, u16, IpAddr)>> = if pids.is_empty() {
+        Some(Vec::new())
+    } else {
+        [false, true].into_iter().try_fold(Vec::new(), |mut acc, tcp| {
+            acc.extend(s.sys.ports_of(tcp, &pids)?.into_iter().filter(|(port, _)| !saved_ports.contains(&(tcp, *port))).map(|(port, addr)| (tcp, port, addr)));
+            Some(acc)
+        })
+    };
+    let mut other_names: Vec<String> = Vec::new();
+    for (tcp, port, _) in other.iter().flatten() {
+        let n = format!("{} {port}", if *tcp { "TCP" } else { "UDP" });
+        if !other_names.contains(&n) {
+            other_names.push(n);
+        }
+    }
+    let other_words = match other_names.len() {
+        0 => String::new(),
+        n if n > 8 => format!("{} and {} more ports", other_names[..8].join(", "), n - 8),
+        _ => other_names.join(" and "),
+    };
+    let other_json = match &other {
+        Some(o) => J::Arr(o.iter().take(32).map(|(tcp, port, addr)| obj! { "protocol" => if *tcp { "tcp" } else { "udp" }, "port" => u32::from(*port), "address" => shown_ip(*addr, private) }).collect()),
+        None => J::Null,
+    };
     // The firewall as read.
     let firewall_json = match &fw {
         Ok((st, rules)) => {
@@ -1475,7 +1510,9 @@ fn status_cmd(s: &Services, call: &Call, off_pc: bool) -> J {
         None if not_checked.is_some_and(|n| n > 0) => "Whether the VibeServe window runs is not known: a process of its name runs from a place that was not opened to check it".to_string(),
         None => "Whether the VibeServe window runs could not be read".to_string(),
         Some(false) => "The VibeServe window is not running: nothing is served".to_string(),
+        Some(true) if words.is_empty() && !other_names.is_empty() => format!("The VibeServe window is running and holds {other_words}, which its saved settings do not name: it keeps the ports it started with until it starts again"),
         Some(true) if words.is_empty() => "The VibeServe window is running and serves nothing".to_string(),
+        Some(true) if !other_names.is_empty() => format!("The VibeServe window is serving {}, and also holds {other_words}, which its saved settings do not name", words.join(", ")),
         Some(true) => format!("The VibeServe window is serving {}", words.join(", ")),
     };
     sum.push_str(&format!(". Firewall reach: {}.", reaches.join(", ")));
@@ -1508,7 +1545,7 @@ fn status_cmd(s: &Services, call: &Call, off_pc: bool) -> J {
         sum,
         vec![
             ("settings", J::from(settings)),
-            ("window", obj! { "exe" => s.window_exe.as_ref().map(|e| e.to_string_lossy().into_owned()), "running" => running, "processes" => processes, "not_checked" => not_checked }),
+            ("window", obj! { "exe" => s.window_exe.as_ref().map(|e| e.to_string_lossy().into_owned()), "running" => running, "processes" => processes, "not_checked" => not_checked, "other_ports" => other_json, "other_ports_total" => other.as_ref().map(Vec::len) }),
             ("servers", J::Arr(servers)),
             ("firewall", firewall_json),
             ("root", root.json()),

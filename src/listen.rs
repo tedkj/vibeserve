@@ -749,6 +749,40 @@ pub fn listeners(tcp: bool, port: u16) -> Option<Vec<(u32, IpAddr)>> {
     Some(out)
 }
 
+/// The same tables the other way round: every port the processes `pids` hold for `tcp`
+/// (listening) or UDP, with the local address, IPv4 and IPv6. For `status`, which says when the
+/// window still serves on ports its saved settings no longer name. None when the tables could not
+/// be read.
+pub fn ports_of(tcp: bool, pids: &[u32]) -> Option<Vec<(u16, IpAddr)>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::*;
+    let pport = |d: u32| u16::from_be(d as u16);
+    let v4 = |a: u32| IpAddr::V4(Ipv4Addr::from(u32::from_be(a)));
+    let v6 = |a: [u8; 16]| IpAddr::V6(Ipv6Addr::from(a));
+    let mut out: Vec<(u16, IpAddr)> = Vec::new();
+    for af in [AF_INET, AF_INET6] {
+        if tcp {
+            // SAFETY: the sizing protocol of GetExtendedTcpTable.
+            let b = fetch(|p, n| unsafe { GetExtendedTcpTable(p, n, 0, af as u32, TCP_TABLE_OWNER_PID_LISTENER, 0) })?;
+            if af == AF_INET {
+                out.extend(rows::<MIB_TCPROW_OWNER_PID>(&b).iter().filter(|r| pids.contains(&r.dwOwningPid)).map(|r| (pport(r.dwLocalPort), v4(r.dwLocalAddr))));
+            } else {
+                out.extend(rows::<MIB_TCP6ROW_OWNER_PID>(&b).iter().filter(|r| pids.contains(&r.dwOwningPid)).map(|r| (pport(r.dwLocalPort), v6(r.ucLocalAddr))));
+            }
+        } else {
+            // SAFETY: the sizing protocol of GetExtendedUdpTable.
+            let b = fetch(|p, n| unsafe { GetExtendedUdpTable(p, n, 0, af as u32, UDP_TABLE_OWNER_PID, 0) })?;
+            if af == AF_INET {
+                out.extend(rows::<MIB_UDPROW_OWNER_PID>(&b).iter().filter(|r| pids.contains(&r.dwOwningPid)).map(|r| (pport(r.dwLocalPort), v4(r.dwLocalAddr))));
+            } else {
+                out.extend(rows::<MIB_UDP6ROW_OWNER_PID>(&b).iter().filter(|r| pids.contains(&r.dwOwningPid)).map(|r| (pport(r.dwLocalPort), v6(r.ucLocalAddr))));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
 // ---------- the adapters' addresses ----------
 
 /// One address of an adapter that is up.
