@@ -232,6 +232,17 @@ pub fn detect(exe: &Path) -> Mode {
 /// The shared folder's name beside the exe, the root until one is picked.
 pub const SHARED: &str = "VibeServe-shared";
 
+/// Whether `<dir>\VibeServe-shared`, the default root of a portable copy, is a link (a junction,
+/// a symbolic link or a mount point). Nobody picked it, and the root field shows it beside the
+/// exe, so the window never serves a folder it leads to elsewhere (a stick prepared by someone
+/// else could point it at any folder of the PC it is plugged into).
+pub fn shared_is_link(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(SHARED)).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// The window's words when `shared_is_link` refuses the default root.
+pub const SHARED_LINK: &str = "VibeServe-shared beside the exe leads elsewhere through a link, so it is not served: pick the folder you want as the root.";
+
 /// The app's folders of a portable copy: its data folders and its default root beside the exe;
 /// the profiles it never serves are this PC's (`on_pc`'s), as always.
 pub fn paths(dir: &Path, on_pc: crate::host::Paths) -> crate::host::Paths {
