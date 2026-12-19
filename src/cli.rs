@@ -1206,7 +1206,14 @@ fn root_view(p: &crate::Prefs, s: &Services) -> RootView {
     let mut profiles = vec![s.paths.profile.clone()];
     profiles.extend(s.paths.others.iter().cloned());
     match paths::Root::open_why(c.as_path(), false, &profiles) {
-        Ok(r) => v.root = Some(r),
+        Ok(r) => {
+            // The app's own folders are never served, as the window keeps them out: each one
+            // that passes the path rule, as the window names it.
+            let log = p.log_folder.as_ref().map_or_else(|| s.paths.local_data.join("syslog"), PathBuf::from);
+            let kept: Vec<PathBuf> = paths::app_folders(&s.paths, s.portable.as_deref(), &log).into_iter().filter(|f| guard::check_path(f, &s.cwd, &places).is_ok()).collect();
+            r.keep_out(&kept);
+            v.root = Some(r);
+        }
         Err(e) => {
             v.state = match e {
                 RootError::NotMade(_) => "not_made",

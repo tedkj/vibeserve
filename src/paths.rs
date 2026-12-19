@@ -420,6 +420,18 @@ pub struct Root {
     dir: File,
     /// The folder as the user named it (for messages).
     pub shown: PathBuf,
+    /// The app's own folders (its settings, its syslog files, a portable copy's VibeServe-data),
+    /// as final paths: never served or written into when they lie inside the root
+    /// (`keep_out`). Empty until it is called.
+    kept_out: std::sync::Mutex<Vec<Vec<u16>>>,
+}
+
+/// The app's own folders no device is ever given, whatever root is picked: its settings and local
+/// data folders, the syslog folder in use, and a portable copy's VibeServe-data beside its exe.
+pub fn app_folders(paths: &crate::host::Paths, portable: Option<&Path>, log_folder: &Path) -> Vec<PathBuf> {
+    let mut v = vec![paths.config.clone(), paths.local_data.clone(), log_folder.to_path_buf()];
+    v.extend(portable.map(|d| d.join(crate::portable::DATA)));
+    v
 }
 
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -470,7 +482,32 @@ impl Root {
                 None => {}
             }
         }
-        Ok(Root { dir, shown: path.to_path_buf() })
+        Ok(Root { dir, shown: path.to_path_buf(), kept_out: Default::default() })
+    }
+
+    /// The app's own folders (`app_folders`), never served: one that lies inside the root, and
+    /// everything in it, is not there for a device (as a hidden step is), neither read, listed
+    /// nor written into. Each is judged by its final path (one not made yet, or on a server, by
+    /// its full path as spelled: a log folder on a share that does not answer never holds up the
+    /// root); a root that is one of them, or lies inside one, is served as the person picked it.
+    /// Replaces the list given before (the log folder can change while the root is open).
+    pub fn keep_out(&self, folders: &[PathBuf]) {
+        use std::os::windows::ffi::OsStrExt;
+        let finals = folders
+            .iter()
+            .map(|p| {
+                let units: Vec<u16> = p.as_os_str().encode_wide().collect();
+                let opened = if crate::portable::on_a_local_letter(p) { create(&units, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS).ok() } else { None };
+                opened.and_then(|f| final_path(&f).ok()).unwrap_or_else(|| spelled_final(p))
+            })
+            .collect();
+        *self.kept_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = finals;
+    }
+
+    /// The kept-out folders that lie inside the root `root` (its final path), never the root
+    /// itself.
+    fn kept_inside(&self, root: &[u16]) -> Vec<Vec<u16>> {
+        self.kept_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|k| inside(root, k) && !same_path(root, k)).cloned().collect()
     }
 
     /// The root's final path now (it follows a rename of the folder).
@@ -479,11 +516,15 @@ impl Root {
     }
 
     /// The final path of what the walk opened, checked to lie inside the root (the walk itself
-    /// found every step neither hidden nor system).
+    /// found every step neither hidden nor system) and outside the app's own folders
+    /// (`keep_out`), which are not there.
     fn checked(&self, root: &[u16], f: &File) -> Result<Vec<u16>, Miss> {
         let fin = final_path(f).map_err(|e| miss_of(&e))?;
         if !inside(root, &fin) {
             return Err(Miss::Outside);
+        }
+        if self.kept_inside(root).iter().any(|k| inside(k, &fin)) {
+            return Err(Miss::NotFound);
         }
         Ok(fin)
     }
@@ -640,7 +681,7 @@ impl Root {
         let fin = self.checked(&root, &f)?;
         let info = file_info(&f).map_err(|e| miss_of(&e))?;
         if info.attributes & DIRECTORY != 0 {
-            return Ok(Found::Dir(Folder { path: fin, at_root: req.parts.is_empty(), dir: f }));
+            return Ok(Found::Dir(Folder { kept_out: self.kept_inside(&root), path: fin, at_root: req.parts.is_empty(), dir: f }));
         }
         Ok(Found::File(Opened { file: f, size: info.size, modified: info.modified }))
     }
@@ -1015,6 +1056,8 @@ pub struct Folder {
     pub at_root: bool,
     /// The folder as the walk opened it: `list` reads it through this handle, never by path.
     dir: File,
+    /// The app's own folders inside the root (`Root::keep_out`): left out of the listing.
+    kept_out: Vec<Vec<u16>>,
 }
 
 /// One entry of a listing.
@@ -1066,6 +1109,7 @@ pub fn list(folder: &Folder) -> Result<(Vec<Entry>, usize), Miss> {
                 && name != ".."
                 && attrs & HIDDEN_OR_SYSTEM == 0
                 && validate(&name).is_ok_and(|r| r.parts.len() == 1)
+                && !folder.kept_out.iter().any(|k| same_path(k, &Root::target(&folder.path, std::slice::from_ref(&name))))
             {
                 if out.len() < MAX_LISTING {
                     out.push(Entry { name, dir: attrs & DIRECTORY != 0, size, modified: written });

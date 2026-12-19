@@ -105,7 +105,7 @@ fn pc_volumes() -> &'static [Option<Vec<u16>>] {
 }
 
 /// A path that starts with a drive letter Windows does not call a network drive.
-fn on_a_local_letter(p: &Path) -> bool {
+pub fn on_a_local_letter(p: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     let u: Vec<u16> = p.as_os_str().encode_wide().take(3).collect();
     if u.len() < 3 || !(u[0] < 128 && (u[0] as u8).is_ascii_alphabetic()) || u[1] != b':' as u16 || u[2] != b'\\' as u16 {

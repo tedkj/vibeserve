@@ -1580,10 +1580,14 @@ impl App {
         // folder that holds one, is ever the root.
         let mut profiles = vec![self.svc.paths.profile.clone()];
         profiles.extend(self.svc.paths.others.iter().cloned());
+        let kept_out = self.app_folders();
         self.bg(move || {
             // A file named as the root means its folder (the one normaliser for input).
             let target = if path.is_file() { path.parent().map(Path::to_path_buf).unwrap_or(path) } else { path };
-            let res = Root::open(&target, create, &profiles).map(|r| (Arc::new(r), target));
+            let res = Root::open(&target, create, &profiles).map(|r| {
+                r.keep_out(&kept_out);
+                (Arc::new(r), target)
+            });
             Msg::RootOpened { epoch, res }
         });
     }
@@ -2309,10 +2313,30 @@ impl App {
         }
     }
 
+    /// The app's own folders no device is given (`paths::app_folders`), with the log folder in
+    /// use now.
+    fn app_folders(&self) -> Vec<PathBuf> {
+        crate::paths::app_folders(&self.svc.paths, self.svc.mode.dir(), &self.log_folder())
+    }
+
     fn set_log_folder(&self, p: PathBuf) {
         self.warn_log_folder(&p);
         let default = p == self.svc.paths.local_data.join("syslog");
         self.syslog.borrow_mut().folder = if default { None } else { Some(p.clone()) };
+        // A root open (or opening) is opened again off this thread, with the new log folder kept
+        // out (`paths::Root::keep_out` looks at the folders); the old one serves until then.
+        let reopen = {
+            let mut r = self.root.borrow_mut();
+            let reopen = r.open.is_some() || r.opening;
+            if reopen {
+                // An open still under way is outdated by the new one (its epoch).
+                r.opening = false;
+            }
+            reopen
+        };
+        if reopen {
+            self.open_root();
+        }
         let v = if default { Some(None) } else { p.to_str().map(|t| Some(crate::portable::keep_root(t, self.svc.drive))) };
         if let Some(v) = v {
             self.save_prefs(move |pr| pr.log_folder = v.clone());
