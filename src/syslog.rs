@@ -678,6 +678,8 @@ pub struct Stats {
     pub refused: AtomicU64,
     /// Connections closed for broken framing.
     pub broken: AtomicU64,
+    /// Datagrams and connections from senders outside the local network, not heard.
+    pub outside: AtomicU64,
 }
 
 pub struct Server {
@@ -753,8 +755,8 @@ pub fn start(bind: &Bind, port: u16, udp: bool, tcp: bool, tuning: Tuning, sink:
         // Read from the socket: the controller's set of bound sockets keeps it.
         server.udp = Some(s.local_addr().map_err(|e| (false, BindError::Other(e.to_string())))?);
         let ready = Ready::new(&s, windows_sys::Win32::Networking::WinSock::FD_READ).map_err(|e| (false, BindError::Other(e.to_string())))?;
-        let (st, sk, rt, lan) = (stop.clone(), sink.clone(), rate.clone(), tuning.lan);
-        let t = std::thread::Builder::new().name("syslog-udp".into()).stack_size(256 * 1024).spawn(move || udp_loop(s, ready, st, sk, rt, lan)).map_err(|e| (false, BindError::Other(e.to_string())))?;
+        let (st, sk, rt, ss, lan) = (stop.clone(), sink.clone(), rate.clone(), stats.clone(), tuning.lan);
+        let t = std::thread::Builder::new().name("syslog-udp".into()).stack_size(256 * 1024).spawn(move || udp_loop(s, ready, st, sk, rt, ss, lan)).map_err(|e| (false, BindError::Other(e.to_string())))?;
         server.threads.push(t);
     }
     if tcp {
@@ -782,7 +784,7 @@ fn add(sink: &dyn Sink, batch: &mut Vec<Message>, raws: &mut Vec<Vec<u8>>, m: Me
     }
 }
 
-fn udp_loop(sock: UdpSocket, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>, rate: Arc<Rate>, lan: fn(std::net::IpAddr) -> bool) {
+fn udp_loop(sock: UdpSocket, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>, rate: Arc<Rate>, stats: Arc<Stats>, lan: fn(std::net::IpAddr) -> bool) {
     let mut buf = vec![0u8; 65_536];
     let mut batch: Vec<Message> = Vec::new();
     let mut raws: Vec<Vec<u8>> = Vec::new();
@@ -801,8 +803,12 @@ fn udp_loop(sock: UdpSocket, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>,
             Ok((n, from)) => {
                 let from = crate::listen::unmap(from);
                 // A sender outside the local network is not heard, whatever the firewall let
-                // through, and it never uses up the rate the local devices share.
-                if lan(from.ip()) && rate.take(from.ip()) {
+                // through, and it never uses up the rate the local devices share; it is counted.
+                let heard = lan(from.ip());
+                if !heard {
+                    stats.outside.fetch_add(1, Ordering::Relaxed);
+                }
+                if heard && rate.take(from.ip()) {
                     let m = Message::new(parse(&buf[..n]), crate::host::now_filetime(), from, false, false);
                     add(sink.as_ref(), &mut batch, &mut raws, m, &buf[..n]);
                 }
@@ -846,8 +852,9 @@ fn tcp_loop(l: TcpListener, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>, 
         }
         match l.accept() {
             Ok((s, from)) => {
-                // A peer outside the local network is closed at once, as HTTP does.
+                // A peer outside the local network is closed at once, as HTTP does, and counted.
                 if !(tuning.lan)(crate::listen::unmap(from).ip()) {
+                    stats.outside.fetch_add(1, Ordering::Relaxed);
                     drop(s);
                     continue;
                 }

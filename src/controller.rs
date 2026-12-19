@@ -2781,10 +2781,14 @@ impl App {
         if over_memory > 0 {
             right.push(format!("{} older out of memory: 64 MiB cap", crate::text::thousands(over_memory)));
         }
-        let (dropped, refused, broken) = self.slot(Kind::Syslog, |sl| match &sl.phase {
-            Phase::Running(Live { srv: Some(Srv::Syslog(sy)), .. }, _) => (sy.rate.dropped.load(Ordering::Relaxed), sy.stats.refused.load(Ordering::Relaxed), sy.stats.broken.load(Ordering::Relaxed)),
-            _ => (0, 0, 0),
+        let (dropped, refused, broken, outside) = self.slot(Kind::Syslog, |sl| match &sl.phase {
+            Phase::Running(Live { srv: Some(Srv::Syslog(sy)), .. }, _) => (sy.rate.dropped.load(Ordering::Relaxed), sy.stats.refused.load(Ordering::Relaxed), sy.stats.broken.load(Ordering::Relaxed), sy.stats.outside.load(Ordering::Relaxed)),
+            _ => (0, 0, 0, 0),
         });
+        // Senders outside the local network: syslog listens to the local network only.
+        if outside > 0 {
+            right.push(format!("{} not heard: not local", crate::text::thousands(outside)));
+        }
         if dropped > 0 {
             right.push(format!("{} dropped: rate", crate::text::thousands(dropped)));
         }
