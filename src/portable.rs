@@ -2,7 +2,11 @@
 //! read: VibeServe is portable when a file named `portable` (exactly, any case, no extension; a
 //! folder does not count) sits next to the exe, or the exe's volume is removable (`GetDriveTypeW`
 //! DRIVE_REMOVABLE, or its disk reports a USB, SD or MMC bus through `IOCTL_STORAGE_QUERY_PROPERTY`
-//! on the volume opened with no access rights). Then its settings live in
+//! on the volume opened with no access rights). The PC's own drive is never a stick: the volume
+//! that holds the Windows folder, or this user's Local AppData folder, is not removable whatever
+//! its drive type or bus says (a laptop's built-in eMMC storage, Windows started from a USB
+//! disk), so a copy there is portable only with the `portable` file. The window and the command
+//! line ask the same function (`portable_dir`). Then its settings live in
 //! `<exe folder>\VibeServe-data\config\` and its syslog files in `VibeServe-data\local\syslog`,
 //! created on the first write, the folder it serves until one is picked is
 //! `<exe folder>\VibeServe-shared` (outside the data folder, so the settings are never served),
@@ -61,33 +65,83 @@ pub fn removable_bus(bus: i32) -> bool {
     bus == BusTypeUsb || bus == BusTypeSd || bus == BusTypeMmc
 }
 
-/// The exe's volume is removable: by drive type, or by its disk's bus (a USB SSD says it is a
-/// fixed disk).
-pub fn on_removable(exe: &Path) -> bool {
+/// The volume root (`C:\`, or a folder a volume is mounted in) a path is on, NUL-terminated.
+fn volume_root(path: &Path) -> Option<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
+    let mut p: Vec<u16> = path.as_os_str().encode_wide().collect();
+    p.push(0);
+    let mut root = vec![0u16; 1024];
+    // SAFETY: NUL-terminated in, a buffer and its length out.
+    if unsafe { windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW(p.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return None;
+    }
+    Some(root)
+}
+
+/// The volume's own name (`\\?\Volume{...}\`, without the NUL) for a root from `volume_root`:
+/// the same volume has the same name by whatever letter or folder it is reached.
+fn volume_name(root: &[u16]) -> Option<Vec<u16>> {
+    let mut name = vec![0u16; 64];
+    // SAFETY: the root (NUL-terminated), a buffer of 50+ units.
+    if unsafe { windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) } == 0 {
+        return None;
+    }
+    let n = name.iter().position(|&c| c == 0)?;
+    name.truncate(n);
+    (n > 0).then_some(name)
+}
+
+/// The names of the PC's own volumes: the one with the Windows folder and the one with this
+/// user's Local AppData folder, read once. A name that cannot be read is None. A Local AppData
+/// kept on a server (a share, or a mapped network drive) is not asked about: nothing here
+/// contacts a server.
+fn pc_volumes() -> &'static [Option<Vec<u16>>] {
+    static OWN: std::sync::OnceLock<Vec<Option<Vec<u16>>>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        let local = crate::host::known_folder_unverified(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData).filter(|p| on_a_local_letter(p));
+        [crate::host::windows_dir(false), local].iter().map(|p| p.as_deref().and_then(volume_root).and_then(|r| volume_name(&r))).collect()
+    })
+}
+
+/// A path that starts with a drive letter Windows does not call a network drive.
+fn on_a_local_letter(p: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let u: Vec<u16> = p.as_os_str().encode_wide().take(3).collect();
+    if u.len() < 3 || !(u[0] < 128 && (u[0] as u8).is_ascii_alphabetic()) || u[1] != b':' as u16 || u[2] != b'\\' as u16 {
+        return false;
+    }
+    let root = [u[0], u[1], u[2], 0];
+    // SAFETY: a NUL-terminated drive root. DRIVE_REMOTE is told from this PC's own table.
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) != 4 }
+}
+
+/// Whether a volume is one of the PC's own, by name. The PC's own drive is never a stick, whatever
+/// its drive type or bus says: a laptop's built-in eMMC storage reports the bus of a card, and
+/// Windows started from a USB disk reports USB. A name that could not be read matches nothing.
+pub fn is_pc_volume(volume: Option<&[u16]>, pc: &[Option<Vec<u16>>]) -> bool {
+    let same = |a: &[u16], b: &[u16]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || (*x < 128 && *y < 128 && (*x as u8).eq_ignore_ascii_case(&(*y as u8))));
+    volume.is_some_and(|v| !v.is_empty() && pc.iter().flatten().any(|own| same(v, own)))
+}
+
+/// The exe's volume is removable: by drive type, or by its disk's bus (a USB SSD says it is a
+/// fixed disk). Never the PC's own volume (`is_pc_volume`), which is asked first.
+pub fn on_removable(exe: &Path) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::*;
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageDeviceProperty};
-    let mut p: Vec<u16> = exe.as_os_str().encode_wide().collect();
-    p.push(0);
-    let mut root = vec![0u16; 1024];
-    // SAFETY: NUL-terminated in, a buffer and its length out.
-    if unsafe { GetVolumePathNameW(p.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+    let Some(root) = volume_root(exe) else { return false };
+    let name = volume_name(&root);
+    if is_pc_volume(name.as_deref(), pc_volumes()) {
         return false;
     }
     // SAFETY: the root just read.
     if unsafe { GetDriveTypeW(root.as_ptr()) } == 2 {
         return true; // DRIVE_REMOVABLE
     }
-    let mut name = vec![0u16; 64];
-    // SAFETY: the root (NUL-terminated), a buffer of 50+ units.
-    if unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) } == 0 {
-        return false;
-    }
+    let Some(name) = name else { return false };
     // `\\?\Volume{…}\` without its last backslash opens the volume itself.
-    let n = name.iter().position(|&c| c == 0).unwrap_or(0);
-    let mut dev = name[..n.saturating_sub(1)].to_vec();
+    let mut dev = name[..name.len() - 1].to_vec();
     dev.push(0);
     // SAFETY: no access rights asked: a query of the device only; closed below.
     let h = unsafe { CreateFileW(dev.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };

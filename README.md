@@ -40,7 +40,9 @@ server is in here to surprise a customer's network.
 - **Portable:** run from a USB stick (or with a file named `portable` next to the exe) it keeps
   its settings and syslog files in `VibeServe-data` beside the exe instead, and its root folder,
   unless you pick another, is `VibeServe-shared` beside the exe (outside `VibeServe-data`, so the
-  settings are never served). A root or log folder on the stick itself is remembered without its
+  settings are never served). A copy on the drive that holds Windows or your AppData folder is
+  never taken for a stick: only a file named `portable` makes it portable. A root or log folder
+  on the stick itself is remembered without its
   drive letter, so it still works when the stick gets another letter on the next PC. It writes
   nothing to the PC's profile or registry. What stays on the PC: the firewall rules the servers
   ask for, while they run (a rule left by a crash is offered for removal the next time VibeServe
