@@ -43,6 +43,12 @@ fn idx(k: Kind) -> usize {
     }
 }
 
+/// Rules in one order, to compare two lists.
+fn sorted_wants(mut v: Vec<Want>) -> Vec<Want> {
+    v.sort_by_key(|w| (w.tcp, w.port));
+    v
+}
+
 fn kind_of(i: i32) -> Option<Kind> {
     match i {
         0 => Some(Kind::Tftp),
@@ -591,6 +597,9 @@ struct Fw {
     /// The newest Set sent, and whether its answer is out.
     sync_seq: u64,
     syncing: bool,
+    /// The rules (sorted) the helper last answered it could not set: never sent again as they
+    /// are, so a firewall that keeps failing is asked once per change, not in a loop.
+    refused: Option<Vec<Want>>,
     asking: bool,
     launching: bool,
     declined: bool,
@@ -1266,6 +1275,10 @@ impl App {
             sl.on = on;
             matches!(sl.phase, Phase::Stopping)
         });
+        if on {
+            // Rules the helper could not set are asked for once more.
+            self.fw.borrow_mut().refused = None;
+        }
         if on && Self::needs_root(k) {
             // A root that failed to open is tried again: a stick plugged in since, or a share
             // that answers now.
@@ -1901,9 +1914,9 @@ impl App {
                         self.helper_gone();
                         return Gate1::Go;
                     }
-                    let mine: Vec<(bool, u16)> = self.ports_of(k);
-                    let held = self.fw.borrow().held.clone();
-                    if mine.iter().all(|(t, p)| held.iter().any(|w| w.tcp == *t && w.port == *p)) {
+                    // Covered, or the helper could not set these very rules: the server runs
+                    // without its rule, as after a failed prompt.
+                    if self.fw_holds(k) || self.fw_refused() {
                         return Gate1::Go;
                     }
                     if !syncing {
@@ -2039,6 +2052,7 @@ impl App {
                     let mut f = self.fw.borrow_mut();
                     f.session = Some(Arc::new(Mutex::new(Some(sess))));
                     f.held = wants;
+                    f.refused = None;
                 }
                 if reply.blocks > 0 {
                     self.toast(&format!("Removed {} Windows block rule{} for VibeServe.", reply.blocks, if reply.blocks == 1 { "" } else { "s" }), ToastKind::Ok, None);
@@ -2057,7 +2071,21 @@ impl App {
         self.advance_all();
     }
 
-    /// Send the helper the rules wanted now, when they differ from what it holds.
+    /// The helper holds a rule for each of this server's ports.
+    fn fw_holds(&self, k: Kind) -> bool {
+        let mine: Vec<(bool, u16)> = self.ports_of(k);
+        let f = self.fw.borrow();
+        mine.iter().all(|(t, p)| f.held.iter().any(|w| w.tcp == *t && w.port == *p))
+    }
+
+    /// The rules wanted now are the ones the helper last could not set.
+    fn fw_refused(&self) -> bool {
+        let wants = sorted_wants(self.wants());
+        self.fw.borrow().refused.as_ref() == Some(&wants)
+    }
+
+    /// Send the helper the rules wanted now, when they differ from what it holds and it has
+    /// not just refused them.
     fn sync_rules(&self) {
         if self.fw.borrow().session.is_none() || self.st.borrow().closing {
             return;
@@ -2065,13 +2093,9 @@ impl App {
         let wants = self.wants();
         let differs = {
             let f = self.fw.borrow();
-            let mut a = f.held.clone();
-            let mut b = wants.clone();
-            a.sort_by_key(|w| (w.tcp, w.port));
-            b.sort_by_key(|w| (w.tcp, w.port));
-            a != b
+            sorted_wants(f.held.clone()) != sorted_wants(wants.clone())
         };
-        if differs && !self.fw.borrow().syncing {
+        if differs && !self.fw.borrow().syncing && !self.fw_refused() {
             self.sync_rules_with(wants);
         }
     }
@@ -2106,10 +2130,15 @@ impl App {
         match res {
             Ok(r) if r.ok => {
                 if newest {
-                    self.fw.borrow_mut().held = wants;
+                    let mut f = self.fw.borrow_mut();
+                    f.held = wants;
+                    f.refused = None;
                 }
             }
             Ok(r) => {
+                if newest {
+                    self.fw.borrow_mut().refused = Some(sorted_wants(wants));
+                }
                 self.toast(&format!("Windows Firewall did not take the change: {}", r.error), ToastKind::Error, None);
             }
             Err(_) => self.helper_gone(),
@@ -2124,6 +2153,7 @@ impl App {
             {
                 let mut f = self.fw.borrow_mut();
                 f.held.clear();
+                f.refused = None;
                 f.lost = true;
                 f.syncing = false;
             }
@@ -2498,12 +2528,14 @@ impl App {
             let f = self.fw.borrow();
             (f.session.is_some(), f.declined || f.failed.is_some() || f.lost)
         };
+        // A helper that could not set this server's rule leaves it as without a helper.
+        let refused = session && self.fw_refused() && !self.fw_holds(k);
         match self.need_shown(k) {
             Need::BlockAll => ("Windows Firewall blocks all incoming connections on this network: other devices cannot connect (Windows Security, Firewall).".into(), 3),
             Need::ReadFailed(_) => ("Windows Firewall's state could not be read, so it listens on this PC only until it can be: VibeServe shares on Private networks only.".into(), 3),
             Need::Public => (format!("{}, so it listens on this PC only: VibeServe shares on Private networks only.", self.not_private()), 3),
             // Not while the question is open: only once it was answered without a rule.
-            Need::Rule if !session && settled => ("Other devices may be blocked by Windows Firewall.".into(), 2),
+            Need::Rule if (!session && settled) || refused => ("Other devices may be blocked by Windows Firewall.".into(), 2),
             _ => (String::new(), 0),
         }
     }
