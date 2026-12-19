@@ -676,6 +676,8 @@ pub struct Stats {
     pub connections: AtomicUsize,
     /// Connections turned away at the cap.
     pub refused: AtomicU64,
+    /// Connections turned away because their address held `per_peer` already.
+    pub crowded: AtomicU64,
     /// Connections closed for broken framing.
     pub broken: AtomicU64,
     /// Datagrams and connections from senders outside the local network, not heard.
@@ -865,7 +867,7 @@ fn tcp_loop(l: TcpListener, ready: Ready, stop: Arc<Stop>, sink: Arc<dyn Sink>, 
                 }
                 // One address never takes every slot.
                 let Some(slot) = peers.take(crate::listen::unmap(from).ip(), tuning.per_peer) else {
-                    stats.refused.fetch_add(1, Ordering::Relaxed);
+                    stats.crowded.fetch_add(1, Ordering::Relaxed);
                     let _ = s.shutdown(std::net::Shutdown::Both);
                     continue;
                 };
