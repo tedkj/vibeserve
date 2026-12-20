@@ -1671,12 +1671,19 @@ impl App {
 
     fn set_root(&self, path: PathBuf) {
         let is_default = path == self.svc.paths.default_root;
-        // The same folder named again is opened again: one that was not there, or that went
-        // away and came back (a stick put back in, a share that answers again), is tried once
-        // more. Only a changed one is saved.
+        // The same folder named again is opened again only when it is not open: one that was not
+        // there (a stick plugged in late, a share that answers again) is tried once more. One open
+        // and serving is left as it is, so nothing is cut off. Only a changed one is saved.
         let (changed, was) = {
             let mut r = self.root.borrow_mut();
             let changed = r.path != path;
+            if !changed && (r.open.is_some() || r.opening) {
+                drop(r);
+                if let Some(ui) = self.ui() {
+                    ui.set_root_text(s(crate::text::clean_path(&path)));
+                }
+                return;
+            }
             r.path = path.clone();
             r.is_default = is_default;
             r.open = None;
