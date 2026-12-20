@@ -1293,18 +1293,39 @@ impl App {
             // Rules the helper could not set are asked for once more.
             self.fw.borrow_mut().refused = None;
         }
+        let mut retry = None;
         if on && Self::needs_root(k) {
             // A root that failed to open is tried again: a stick plugged in since, or a share
-            // that answers now.
-            let mut r = self.root.borrow_mut();
-            if r.open.is_none() && !r.opening {
-                r.error = None;
+            // that answers now. The other server that failed on that same error waits for this
+            // open too, so it starts as well when the root is there.
+            let was = {
+                let mut r = self.root.borrow_mut();
+                if r.open.is_none() && !r.opening { r.error.take() } else { None }
+            };
+            if let Some(was) = was {
+                for o in [Kind::Tftp, Kind::Http] {
+                    let moved = self.slot(o, |sl| {
+                        let failed_on_it = o != k && sl.on && matches!(&sl.phase, Phase::Failed(w, None) if *w == was);
+                        if failed_on_it {
+                            sl.phase = Phase::Waiting("Opening the root folder…");
+                        }
+                        failed_on_it
+                    });
+                    if moved {
+                        retry = Some(o);
+                    }
+                }
             }
         }
         if on {
             if !stopping {
                 self.slot(k, |sl| sl.phase = Phase::Waiting("Starting…"));
                 self.advance(k);
+            }
+            // The other server asks for the open itself when this one did not (a port that is
+            // not a number, a server still stopping); otherwise it waits for this one's.
+            if let Some(o) = retry {
+                self.advance(o);
             }
         } else {
             self.stop(k);
