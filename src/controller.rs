@@ -635,6 +635,8 @@ struct State {
     toast_time: HashMap<i32, (u64, u64)>,
     adapters: Vec<LocalAddr>,
     adapters_error: Option<String>,
+    /// The adapters were read once: until then no address is judged gone.
+    adapters_read: bool,
     bind_keys: [Vec<String>; 3],
     last_drain: Option<Instant>,
     closing: bool,
@@ -1051,6 +1053,7 @@ impl App {
                     Ok(a) => {
                         st.adapters = a;
                         st.adapters_error = None;
+                        st.adapters_read = true;
                     }
                     Err(e) => st.adapters_error = Some(e),
                 }
@@ -2541,9 +2544,9 @@ impl App {
     }
 
     fn show_cards(&self, ui: &AppWindow) {
-        let (adapters, adapters_error, addrs_open) = {
+        let (adapters, adapters_error, addrs_open, adapters_known) = {
             let st = self.st.borrow();
-            (st.adapters.clone(), st.adapters_error.clone(), st.addrs_open)
+            (st.adapters.clone(), st.adapters_error.clone(), st.addrs_open, st.adapters_read && st.adapters_error.is_none())
         };
         for k in KINDS {
             let i = idx(k);
@@ -2568,7 +2571,12 @@ impl App {
                         if matches!(bind, Bind::All) && lines.is_empty() {
                             st = if adapters_error.is_some() { "Listening on all addresses (the adapters could not be read)".into() } else { "Listening on all addresses (no network adapter is up)".into() };
                         }
-                        (st, 1, String::new(), crate::view::fold_lines(lines, addrs_open[i]))
+                        // Its one address has left the PC: a warning, until the address is back.
+                        let gone = adapters_known && crate::view::left_the_pc(bind, &adapters);
+                        if gone {
+                            st = format!("{st}, which is not on this PC now");
+                        }
+                        (st, if gone { 2 } else { 1 }, String::new(), crate::view::fold_lines(lines, addrs_open[i]))
                     }
                 };
                 let card = CardView {

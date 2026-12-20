@@ -124,6 +124,16 @@ pub fn fold_lines(mut lines: Vec<AddrLine>, open: bool) -> Vec<AddrLine> {
     lines
 }
 
+/// A server bound to one address that is no longer among the PC's addresses (another network
+/// after sleep, a new DHCP lease): Windows keeps the socket bound, but no device reaches it.
+/// Never this PC's own loopback, which no adapter lists.
+pub fn left_the_pc(bind: &Bind, adapters: &[LocalAddr]) -> bool {
+    match bind {
+        Bind::One(ip, scope) => !ip.is_loopback() && !adapters.iter().any(|a| a.addr == *ip && (a.scope == *scope || *scope == 0)),
+        Bind::All => false,
+    }
+}
+
 /// "Listening on 3 addresses", "Listening on 192.168.1.20".
 pub fn listening(bind: &Bind, count: usize) -> String {
     match bind {
