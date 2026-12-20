@@ -330,6 +330,53 @@ fn spelled_final(p: &Path) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// The final path of one of the app's own folders (`Root::kept_finals`): opened on a local
+/// letter; on a server, as spelled, never opened (a share that does not answer never holds up
+/// the root). A mapped network drive is spelled through the share it maps (`unc_of` its letter),
+/// as the root's final path names a folder on that drive: `Z:\Firmware\logs` is
+/// `\\?\UNC\nas\share\Firmware\logs`.
+fn kept_final(p: &Path, unc_of: impl Fn(char) -> Option<String>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    if let Some(unc) = through_share(p, unc_of) {
+        return spelled_final(&unc);
+    }
+    let units: Vec<u16> = p.as_os_str().encode_wide().collect();
+    let opened = if crate::portable::on_a_local_letter(p) { create(&units, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS).ok() } else { None };
+    opened.and_then(|f| final_path(&f).ok()).unwrap_or_else(|| spelled_final(p))
+}
+
+/// `X:\rest` spelled through the share `unc_of('X')` names (`\\server\share\rest`); None when the
+/// path does not start with a drive letter or the letter maps no share.
+fn through_share(p: &Path, unc_of: impl Fn(char) -> Option<String>) -> Option<PathBuf> {
+    let s = p.to_str()?;
+    let b = s.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    let share = unc_of(char::from(b[0].to_ascii_uppercase()))?;
+    Some(PathBuf::from(format!("{}{}", share.trim_end_matches('\\'), &s[2..])))
+}
+
+/// The share a mapped network drive's letter stands for (`\\nas\share`), from this PC's own
+/// table of connections (no server is asked); None for any other letter.
+fn mapped_share(letter: char) -> Option<String> {
+    use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+    // SAFETY: a NUL-terminated drive root. DRIVE_REMOTE is told from this PC's own table.
+    if unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } != 4 {
+        return None;
+    }
+    let local: Vec<u16> = format!("{letter}:\0").encode_utf16().collect();
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: a NUL-terminated local name, and a buffer of `len` units that the call fills.
+    if unsafe { WNetGetConnectionW(local.as_ptr(), buf.as_mut_ptr(), &mut len) } != 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0)?;
+    String::from_utf16(&buf[..n]).ok().filter(|s| s.starts_with(r"\\"))
+}
+
 /// How a root relates to a user's profile folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Holds {
@@ -488,8 +535,8 @@ impl Root {
     /// The app's own folders (`app_folders`), never served: one that lies inside the root, and
     /// everything in it, is not there for a device (as a hidden step is), neither read, listed
     /// nor written into. Each is judged by its final path (one not made yet, or on a server, by
-    /// its full path as spelled: a log folder on a share that does not answer never holds up the
-    /// root); a root that is one of them, or lies inside one, is served as the person picked it.
+    /// its full path as spelled, a mapped drive through its share: a log folder on a share that
+    /// does not answer never holds up the root); a root that is one of them, or lies inside one, is served as the person picked it.
     /// Replaces the list given before (the log folder can change while the root is open).
     pub fn keep_out(&self, folders: &[PathBuf]) {
         self.set_kept_out(Root::kept_finals(folders));
@@ -498,15 +545,7 @@ impl Root {
     /// `keep_out` in two halves, so the window can judge the folders off its own thread and hand
     /// the result to the root already open: the folders' final paths (this opens them) ...
     pub fn kept_finals(folders: &[PathBuf]) -> Vec<Vec<u16>> {
-        use std::os::windows::ffi::OsStrExt;
-        folders
-            .iter()
-            .map(|p| {
-                let units: Vec<u16> = p.as_os_str().encode_wide().collect();
-                let opened = if crate::portable::on_a_local_letter(p) { create(&units, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS).ok() } else { None };
-                opened.and_then(|f| final_path(&f).ok()).unwrap_or_else(|| spelled_final(p))
-            })
-            .collect()
+        folders.iter().map(|p| kept_final(p, mapped_share)).collect()
     }
 
     /// ... and the list kept out from now on, replacing the one before (opens nothing).
