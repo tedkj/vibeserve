@@ -2323,6 +2323,17 @@ fn minutes(t: &str) -> String {
     t.chars().take(16).collect()
 }
 
+/// A file line's message without the line ends and NULs a sender put at its end, as written
+/// (`\x0a`, `\x0d`, `\x00`): the window's parser trims those bytes before it shows a row
+/// (`syslog::parse`), and the file keeps them, escaped. A sender that typed those four characters
+/// at the end itself is trimmed the same way; the file cannot tell the two apart.
+fn trim_escaped_end(mut m: &str) -> &str {
+    while let Some(rest) = m.strip_suffix("\\x0a").or_else(|| m.strip_suffix("\\x0d")).or_else(|| m.strip_suffix("\\x00")) {
+        m = rest;
+    }
+    m
+}
+
 fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J> {
     let (prefs, settings) = read_prefs(s);
     let log = log_view(&prefs, s);
@@ -2432,7 +2443,7 @@ fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J>
                 return;
             }
             // The window's parser splits the message into its fields; nothing is decoded.
-            let p = syslog::parse(l.message.as_bytes());
+            let p = syslog::parse(trim_escaped_end(l.message).as_bytes());
             if let Some(m) = &q.text {
                 let has = |x: &str| x.to_lowercase().contains(m.as_str());
                 if !(has(&p.msg) || has(&p.host) || has(&p.app)) {
