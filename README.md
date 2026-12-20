@@ -50,8 +50,10 @@ server is in here to surprise a customer's network.
   runs on that PC, so one left on a PC the stick never comes back to stays there), and what
   Windows records of every program run (Prefetch, recent-programs lists). The command line's
   `firewall allow` refuses a VibeServe.exe on a stick: a lasting rule for a path on a stick would
-  also let in any other program put there later. On a stick that cannot be written, the settings
-  it finds there are used and changes last until VibeServe closes.
+  also let in any other program put there later. It refuses a portable copy outside your user
+  folder (`C:\Tools`, say) for the same reason, since other accounts can often write there. On a
+  stick that cannot be written, the settings it finds there are used and changes last until
+  VibeServe closes.
 - **Uninstalling** removes the two exes, the licence files, the Start menu shortcut and the entry
   in Installed apps. Your settings (`%APPDATA%\com.tedkj.vibeserve`), the syslog files
   (`%LOCALAPPDATA%\com.tedkj.vibeserve`, or the folder you picked) and the root folder with

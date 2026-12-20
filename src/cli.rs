@@ -216,7 +216,7 @@ const FIREWALL: Cmd = Cmd {
     result: "summary, server, program (VibeServe.exe as the rules name it), owner { pid } (the window process the rules are tagged with), rules [ { protocol, port, state (added, present: the same rule was there already, failed) } ], profile (Private), remote (LocalSubnet).",
     not_together: &[&["--udp", "--tcp"]],
     notes: &[
-        "Refused: needs_admin (this shell is not elevated), window_not_running (the rules are tagged with a running window), other_account (this elevated shell runs as another account than the running window: rules tagged with that account would never be the window's to remove), exe_refused (VibeServe.exe beside this exe is not a file on a fixed local drive), rule_failed (Windows Firewall refused a rule: Windows' words in detail; error partial when some went in). Nothing here rests on a file: the server and the port come from this line, the program, the window and its user from Windows.",
+        "Refused: needs_admin (this shell is not elevated), window_not_running (the rules are tagged with a running window), other_account (this elevated shell runs as another account than the running window: rules tagged with that account would never be the window's to remove), exe_refused (VibeServe.exe beside this exe is not a file on a fixed local drive, or is a portable copy outside your user folder, where other accounts can often replace it), rule_failed (Windows Firewall refused a rule: Windows' words in detail; error partial when some went in). Nothing here rests on a file: the server and the port come from this line, the program, the window and its user from Windows.",
         "The rules last longer than the window unless its own firewall prompt was allowed: that prompt's helper removes every rule tagged with the window when the window closes, and removes these where they differ from the servers it runs whenever it sets its own rules. Left over after the window closes, they are found by the next window to start, which offers to remove them (Windows asks for administrator rights).",
     ],
     ..Cmd::EMPTY
@@ -1749,7 +1749,8 @@ fn settings_cmd(key: &str, value: &str, s: &Services) -> Result<J, Failure> {
 /// from an elevated shell of another account than the window's (`other_account`): rules tagged
 /// with that account are never the window's to remove. Nothing rests on a file anyone could
 /// plant (the elevated-shell rule): the server and port from this line, the program
-/// (VibeServe.exe beside this exe, on a fixed local drive), the owner (its running process) and
+/// (VibeServe.exe beside this exe, on a fixed local drive, and a portable copy's only inside the
+/// user's folder), the owner (its running process) and
 /// its user from Windows. Unelevated: `needs_admin`.
 fn allow_cmd(server: Kind, port: u16, udp: bool, tcp: bool, s: &Services) -> Outcome<J> {
     if s.elevated != Some(true) {
@@ -1758,6 +1759,13 @@ fn allow_cmd(server: Kind, port: u16, udp: bool, tcp: bool, s: &Services) -> Out
     let Some(exe) = s.window_exe.clone().filter(|e| crate::dialogs::local_fixed(e)) else {
         return Outcome::fail(Failure::refused("VibeServe.exe beside this command line is not a file on a fixed local drive, so no rule names it.", "exe_refused"));
     };
+    // A portable copy outside the user's own folder (C:\Tools, say) sits where other accounts can
+    // often write, the place the installer refuses for that reason: a rule that outlives the
+    // window must not name an exe another account could replace. The window's own prompt still
+    // serves it (its rules go when the window closes).
+    if s.portable.is_some() && !in_profile(&exe, &s.paths.profile) {
+        return Outcome::fail(Failure::refused("This portable VibeServe is not inside your user folder, where another account may be able to replace VibeServe.exe, so no lasting rule names it. The window's own firewall prompt still works: its rules go when the window closes.", "exe_refused"));
+    }
     let Some((pid, started)) = s.sys.processes_of(&exe).and_then(|p| p.found.first().copied()) else {
         return Outcome::fail(Failure::refused("No VibeServe window runs: the rules are tagged with a running window.", "window_not_running"));
     };
@@ -2321,6 +2329,13 @@ fn each_line(r: &mut impl std::io::Read, budget: u64, skip_first: bool, deadline
 /// time text, checked by `read_file_line`.
 fn minutes(t: &str) -> String {
     t.chars().take(16).collect()
+}
+
+/// `exe` lies inside the user's own folder `profile` (by its components, any case).
+fn in_profile(exe: &Path, profile: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let w = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().collect() };
+    !profile.as_os_str().is_empty() && crate::paths::inside(&w(profile), &w(exe))
 }
 
 /// A file line's message without the line ends and NULs a sender put at its end, as written
