@@ -853,7 +853,14 @@ impl App {
         match &app.svc.mode {
             Mode::Installed => {}
             Mode::Portable { dir } => ui.set_portable_tip(s(format!("Settings and syslog files are kept in {}. {PORTABLE_TRACE}", data(dir)))),
-            Mode::ReadOnly { dir } => ui.set_portable_tip(s(format!("{} cannot be written, or leads elsewhere through a link: settings are kept until VibeServe closes. {PORTABLE_TRACE}", data(dir)))),
+            Mode::ReadOnly { dir } => {
+                // A link is named as the reason: the folder itself may well be writable.
+                let why = match crate::portable::data_link(dir) {
+                    Some(link) => format!("{} is a link to another place, which this copy cannot use", crate::text::clean_path(&link)),
+                    None => format!("{} cannot be written", data(dir)),
+                };
+                ui.set_portable_tip(s(format!("{why}: settings are kept until VibeServe closes. {PORTABLE_TRACE}")))
+            }
         }
         ui.set_syslog_rows(ModelRc::from(app.syslog.borrow().model.clone()));
         ui.set_tftp_log(ModelRc::from(app.logs[0].clone()));
