@@ -1003,6 +1003,10 @@ fn respond(s: &mut TcpStream, head: &Head, share: &Share, carry: &mut Vec<u8>, t
                 let wait = pace.wait(t, sent, tuning.idle);
                 let _ = s.set_write_timeout(Some(tuning.timeout(wait)));
                 if let Err(e) = s.write_all(&buf[..n]) {
+                    // Turning the server off shuts every connection down: not the client's doing.
+                    if stop.stopped() {
+                        return (status, sent, format!("stopped with the server after {}", crate::text::bytes(sent)), Outcome::Failed, false);
+                    }
                     // A timeout the deadline set is the pace's, even one that fired a
                     // little early (a send that timed out can't be taken up again). One the idle
                     // time set is a client that stopped reading (RSA-1), not one that closed.
@@ -1104,6 +1108,8 @@ fn put(s: &mut TcpStream, head: &Head, req: &crate::paths::Request, share: &Shar
         // A body that stops or stalls got no answer: status 0, the words alone (no "201": nothing
         // was created and no status was sent).
         let n = match s.read(&mut buf[..want]) {
+            // Turning the server off shuts every connection down: not the uploader's doing.
+            Ok(0) | Err(_) if stop.stopped() => return (0, got, format!("stopped with the server after {} (temp file removed)", crate::text::bytes(got)), Outcome::Failed, false),
             Ok(0) => return (0, got, format!("the upload stopped after {} of {} (temp file removed)", crate::text::bytes(got), crate::text::bytes(len)), Outcome::Failed, false),
             Ok(n) => n,
             Err(_) if pace.behind(t, got) => return slow(s, got),
