@@ -143,6 +143,10 @@ pub struct Services {
     /// A portable copy's drive letter: a root or log folder on it is kept as `?:\rest`
     /// (`portable::keep_root`). None for an installed copy, which keeps folders as typed.
     pub drive: Option<char>,
+    /// Whether the open root still answers (its final path can be read), asked off the window's
+    /// thread when the same folder is named again: false for a stick pulled and put back, whose
+    /// old handle is dead.
+    pub root_alive: Arc<dyn Fn(&Root) -> bool + Send + Sync>,
 }
 
 /// What a portable copy leaves on the PC anyway, said in its chip's tip.
@@ -190,6 +194,7 @@ impl Services {
             release: Release::this(),
             mode,
             drive,
+            root_alive: Arc::new(|r: &Root| r.final_path().is_ok()),
         }
     }
 }
@@ -411,6 +416,8 @@ enum Msg {
     /// The app's own folders as final paths, for the root that was open when they were asked
     /// for (the log folder changed).
     KeptOut { seq: u64, root: Arc<Root>, finals: Vec<Vec<u16>> },
+    /// Whether the root that was open when its folder was named again still answers.
+    RootProbed { root: Arc<Root>, alive: bool },
     FwRead { epoch: u64, res: Result<(Status, Vec<Rule>), String> },
     FwOpened { epoch: u64, wants: Vec<Want>, res: Result<(Box<dyn GateSession>, Reply), Launch> },
     FwReply { seq: u64, wants: Vec<Want>, res: Result<Reply, String> },
@@ -1059,6 +1066,11 @@ impl App {
             Msg::KeptOut { seq, root, finals } => {
                 if self.root.borrow().kept == seq {
                     root.set_kept_out(finals);
+                }
+            }
+            Msg::RootProbed { root, alive } => {
+                if !alive {
+                    self.root_dead(&root);
                 }
             }
             Msg::FwRead { epoch, res } => self.fw_read(epoch, res),
@@ -1717,9 +1729,20 @@ impl App {
             let mut r = self.root.borrow_mut();
             let changed = r.path != path;
             if !changed && (r.open.is_some() || r.opening) {
+                let held = if r.opening { None } else { r.open.clone() };
                 drop(r);
                 if let Some(ui) = self.ui() {
                     ui.set_root_text(s(crate::text::clean_path(&path)));
+                }
+                // A root counted as open may have a dead handle (its stick pulled and put back):
+                // asked off this thread, and opened again only when it no longer answers. One that
+                // answers, renamed or not, is left alone.
+                if let Some(root) = held {
+                    let alive = self.svc.root_alive.clone();
+                    self.bg(move || {
+                        let ok = alive(&root);
+                        Msg::RootProbed { root, alive: ok }
+                    });
                 }
                 return;
             }
@@ -1759,6 +1782,20 @@ impl App {
             self.open_root();
         }
         self.refresh();
+    }
+
+    /// The open root no longer answers: opened again from its path, unless another root or an
+    /// open under way replaced it meanwhile.
+    fn root_dead(&self, root: &Arc<Root>) {
+        let path = {
+            let mut r = self.root.borrow_mut();
+            if r.opening || !r.open.as_ref().is_some_and(|o| Arc::ptr_eq(o, root)) {
+                return;
+            }
+            r.open = None;
+            r.path.clone()
+        };
+        self.set_root(path);
     }
 
     fn root_escaped(&self) -> bool {
