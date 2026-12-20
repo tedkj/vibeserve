@@ -589,7 +589,7 @@ fn timed_out(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
 }
 
-/// A write to the client that failed, in the log's words (RSA-1): one that timed out waited the
+/// A write to the client that failed, in the log's words: one that timed out waited the
 /// idle time with nothing taken, so the client is still connected but stopped reading; any other
 /// error is a close (a reset or an abort).
 fn not_taken(e: &std::io::Error, idle: Duration) -> String {
@@ -1009,7 +1009,7 @@ fn respond(s: &mut TcpStream, head: &Head, share: &Share, carry: &mut Vec<u8>, t
                     }
                     // A timeout the deadline set is the pace's, even one that fired a
                     // little early (a send that timed out can't be taken up again). One the idle
-                    // time set is a client that stopped reading (RSA-1), not one that closed.
+                    // time set is a client that stopped reading, not one that closed.
                     if pace.behind(t, sent) || (timed_out(&e) && wait < tuning.idle) {
                         return (status, sent, slow(sent), Outcome::Failed, false);
                     }

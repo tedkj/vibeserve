@@ -251,8 +251,8 @@ impl Srv {
 /// shows the read it showed before (`prev`), so "unknown" or "this PC only" is never shown while
 /// such a socket is bound. Once that socket is only a stopped server's, kept by a thread
 /// its stop left (`left`), the window shows the newest read and its firewall state says a
-/// stopped server is still closing and may still hold a socket on the network (RSA-3: judged on
-/// its sockets as bound, not on what the left threads hold), until that thread ends.
+/// stopped server is still closing and may still hold a socket on the network (judged on its
+/// sockets as bound, not on what the left threads hold), until that thread ends.
 struct Net {
     /// The newest read (none yet: `Need::Reading`).
     read: Option<FwRead>,
@@ -307,7 +307,7 @@ impl Shared {
 
     /// Only a thread a stop left may hold such a socket (until it ends; a file call deaf
     /// to the stop may never return). Judged on the stopped server's sockets as bound, not on
-    /// what its left threads hold (RSA-3), so the window says "may".
+    /// what its left threads hold, so the window says "may".
     fn stuck(&self, net: &Net) -> bool {
         self.unallowed(net, true)
     }
@@ -2717,9 +2717,9 @@ impl App {
         let v = match &shown {
             // Never "unknown" or "not shared" while a stopped server's thread may still
             // hold a socket on the network, and never the state from before its stop either.
-            // RSA-3: judged on the stopped server's sockets as bound, not on what its left
-            // threads hold, so the tip says only what is known. RSA-2: a click still reads the
-            // firewall again while the newest read failed (a read that succeeds can end this).
+            // Judged on the stopped server's sockets as bound, not on what its left threads
+            // hold, so the tip says only what is known. A click still reads the firewall again
+            // while the newest read failed (a read that succeeds can end this).
             _ if stuck => FirewallView { text: s("Firewall: a server is still closing"), kind: 2, tip: s(closing_tip(read_failed)), action: read_failed },
             None => FirewallView { text: s("Firewall: checking…"), kind: 0, tip: s("Reading Windows Firewall's state (no admin needed)."), action: false },
             Some(Err(e)) => FirewallView { text: s("Firewall: unknown"), kind: 2, tip: s(format!("Windows Firewall's state could not be read ({}), so the servers listen on this PC only until it can be. Click to try again.", crate::text::clean(e))), action: true },
@@ -3011,7 +3011,7 @@ pub fn left_toast(k: Kind, left: usize) -> String {
 }
 
 /// The tip of "Firewall: a server is still closing": claims no more than is known,
-/// whichever server it is, and offers the click only while the newest read failed (RSA-2).
+/// whichever server it is, and offers the click only while the newest read failed.
 pub fn closing_tip(read_failed: bool) -> String {
     format!(
         "A server that stopped has a thread that has not ended yet, most likely waiting on {}. Until it ends, it may still hold a socket other devices can reach. It ends once that lets go, which may take a while, and the firewall's state shows again then.{}",
