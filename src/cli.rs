@@ -202,7 +202,7 @@ const SETTINGS: Cmd = Cmd {
 
 const FIREWALL: Cmd = Cmd {
     name: "firewall",
-    purpose: "In a shell already run as administrator: let the network reach one of the running window's servers, with the rules the window's firewall prompt adds when you allow it: inbound, VibeServe.exe only, the port given, from the local subnet only, on Private networks only, tagged with the running window. They stay after that window closes (the window removes only the rules its own prompt added); the next window to start finds them left over and offers to remove them, and Windows then asks for administrator rights. Not elevated: refused (needs_admin); it never asks for administrator rights itself.",
+    purpose: "In a shell already run as administrator: let the network reach one of the running window's servers, with the rules the window's firewall prompt adds when you allow it: inbound, VibeServe.exe only, the port given, from the local subnet only, on Private networks only, tagged with the running window. They stay after that window closes, unless its own firewall prompt was allowed too: its helper removes every rule tagged with the window, these included. Rules left over are found by the next window to start, which offers to remove them, and Windows then asks for administrator rights. Not elevated: refused (needs_admin); it never asks for administrator rights itself.",
     args: &[
         Arg { name: "action", ty: Type::Words(&["allow"]), required: true, many: false, meaning: "allow." },
         Arg { name: "server", ty: Type::Words(&["tftp", "syslog", "http"]), required: true, many: false, meaning: "tftp (UDP), syslog (UDP and TCP, or --udp / --tcp alone) or http (TCP)." },
@@ -217,7 +217,7 @@ const FIREWALL: Cmd = Cmd {
     not_together: &[&["--udp", "--tcp"]],
     notes: &[
         "Refused: needs_admin (this shell is not elevated), window_not_running (the rules are tagged with a running window), other_account (this elevated shell runs as another account than the running window: rules tagged with that account would never be the window's to remove), exe_refused (VibeServe.exe beside this exe is not a file on a fixed local drive), rule_failed (Windows Firewall refused a rule: Windows' words in detail; error partial when some went in). Nothing here rests on a file: the server and the port come from this line, the program, the window and its user from Windows.",
-        "The rules last longer than the window: its Stop and its close remove only the rules its own prompt added, and when its prompt later sets its own rules it removes these where they differ from the servers it runs. Left over after the window closes, they are found by the next window to start, which offers to remove them (Windows asks for administrator rights).",
+        "The rules last longer than the window unless its own firewall prompt was allowed: that prompt's helper removes every rule tagged with the window when the window closes, and removes these where they differ from the servers it runs whenever it sets its own rules. Left over after the window closes, they are found by the next window to start, which offers to remove them (Windows asks for administrator rights).",
     ],
     ..Cmd::EMPTY
 };
@@ -1742,9 +1742,10 @@ fn settings_cmd(key: &str, value: &str, s: &Services) -> Result<J, Failure> {
 
 /// `firewall allow <server>`: in a shell already elevated, the rules the window's firewall prompt
 /// has its helper add (`firewall::NewRule::server`: inbound, allow, VibeServe.exe only, the
-/// local subnet only, Private networks only), tagged with the running window. They outlive it:
-/// the window removes only the rules its own helper session added, so these stay until a window
-/// starting later finds them left over and offers to remove them (a UAC prompt then). Refused
+/// local subnet only, Private networks only), tagged with the running window. They outlive it
+/// unless the window has a helper session of its own: that helper removes every rule tagged with
+/// the window (`firewall::mine`), these included. Left over, a window starting later finds them
+/// and offers to remove them (a UAC prompt then). Refused
 /// from an elevated shell of another account than the window's (`other_account`): rules tagged
 /// with that account are never the window's to remove. Nothing rests on a file anyone could
 /// plant (the elevated-shell rule): the server and port from this line, the program
@@ -1800,7 +1801,7 @@ fn allow_cmd(server: Kind, port: u16, udp: bool, tcp: bool, s: &Services) -> Out
     }
     let name = purpose.words();
     let summary = match (added, failed) {
-        (_, 0) => format!("The {name} server's port is open to the local subnet on Private networks for VibeServe.exe ({added} rule{} added). The rules stay after the window closes, until a window starting later removes them (Windows then asks for administrator rights).", if added == 1 { "" } else { "s" }),
+        (_, 0) => format!("The {name} server's port is open to the local subnet on Private networks for VibeServe.exe ({added} rule{} added). The rules stay after the window closes, unless its own firewall prompt was allowed too (its helper then removes them with its own), until a window starting later removes them (Windows then asks for administrator rights).", if added == 1 { "" } else { "s" }),
         _ => format!("{failed} of the {name} server's rules could not be added; {added} went in."),
     };
     let result = J::result(

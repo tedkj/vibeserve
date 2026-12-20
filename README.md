@@ -111,8 +111,10 @@ file on, `syslog` has files to read. `firewall allow` takes the port from its ow
 from a file), refuses unless the shell is elevated (`needs_admin`) or a window runs to own the
 rules (`window_not_running`) or the shell runs as another account than the window
 (`other_account`), and never asks for administrator rights itself. The rules stay after the
-window closes (the window removes only the rules its own prompt added): the next window to start
-finds them left over and offers to remove them, and Windows then asks for administrator rights.
+window closes, unless that window's own firewall prompt was allowed too: its helper removes every
+rule tagged with the window, these included, when the window closes, and where they differ from
+the servers it runs. Rules left over are found by the next window to start, which offers to
+remove them, and Windows then asks for administrator rights.
 
 The root and the log folder come from the window's settings (`settings set` writes them there),
 never from an argument of `status`, `path` or `syslog`; one you saved on a network share is read
