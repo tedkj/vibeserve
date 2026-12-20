@@ -492,15 +492,25 @@ impl Root {
     /// root); a root that is one of them, or lies inside one, is served as the person picked it.
     /// Replaces the list given before (the log folder can change while the root is open).
     pub fn keep_out(&self, folders: &[PathBuf]) {
+        self.set_kept_out(Root::kept_finals(folders));
+    }
+
+    /// `keep_out` in two halves, so the window can judge the folders off its own thread and hand
+    /// the result to the root already open: the folders' final paths (this opens them) ...
+    pub fn kept_finals(folders: &[PathBuf]) -> Vec<Vec<u16>> {
         use std::os::windows::ffi::OsStrExt;
-        let finals = folders
+        folders
             .iter()
             .map(|p| {
                 let units: Vec<u16> = p.as_os_str().encode_wide().collect();
                 let opened = if crate::portable::on_a_local_letter(p) { create(&units, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS).ok() } else { None };
                 opened.and_then(|f| final_path(&f).ok()).unwrap_or_else(|| spelled_final(p))
             })
-            .collect();
+            .collect()
+    }
+
+    /// ... and the list kept out from now on, replacing the one before (opens nothing).
+    pub fn set_kept_out(&self, finals: Vec<Vec<u16>>) {
         *self.kept_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = finals;
     }
 

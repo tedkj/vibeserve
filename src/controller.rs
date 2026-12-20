@@ -408,6 +408,9 @@ enum Msg {
     /// `left`: threads the stop left in a file call (they end on their own).
     Stopped { kind: Kind, epoch: u64, left: usize },
     RootOpened { epoch: u64, res: Result<(Arc<Root>, PathBuf), String> },
+    /// The app's own folders as final paths, for the root that was open when they were asked
+    /// for (the log folder changed).
+    KeptOut { seq: u64, root: Arc<Root>, finals: Vec<Vec<u16>> },
     FwRead { epoch: u64, res: Result<(Status, Vec<Rule>), String> },
     FwOpened { epoch: u64, wants: Vec<Want>, res: Result<(Box<dyn GateSession>, Reply), Launch> },
     FwReply { seq: u64, wants: Vec<Want>, res: Result<Reply, String> },
@@ -581,6 +584,9 @@ struct RootSlot {
     opening: bool,
     error: Option<String>,
     epoch: u64,
+    /// The last new list of the app's own folders asked for the open root (`Msg::KeptOut`): an
+    /// older answer that comes in later is dropped.
+    kept: u64,
 }
 
 /// The helper's session, shared with the worker that talks to it.
@@ -799,7 +805,7 @@ impl App {
                     Bind::All => None,
                 },
             }),
-            root: RefCell::new(RootSlot { path: root_path, is_default, open: None, opening: false, error: None, epoch: 0 }),
+            root: RefCell::new(RootSlot { path: root_path, is_default, open: None, opening: false, error: None, epoch: 0, kept: 0 }),
             fw: RefCell::new(Fw::default()),
             syslog: RefCell::new(Syslog {
                 model: Rc::new(SyslogModel { store: RefCell::new(SyslogStore::new()), selected: Cell::new(None), notify: ModelNotify::default() }),
@@ -1043,6 +1049,11 @@ impl App {
             Msg::Closed => self.st.borrow_mut().closes += 1,
             Msg::Stopped { kind, epoch, left } => self.stopped(kind, epoch, left),
             Msg::RootOpened { epoch, res } => self.root_opened(epoch, res),
+            Msg::KeptOut { seq, root, finals } => {
+                if self.root.borrow().kept == seq {
+                    root.set_kept_out(finals);
+                }
+            }
             Msg::FwRead { epoch, res } => self.fw_read(epoch, res),
             Msg::FwOpened { epoch, wants, res } => self.fw_opened(epoch, wants, res),
             Msg::FwReply { seq, wants, res } => self.fw_reply(seq, wants, res),
@@ -2386,18 +2397,31 @@ impl App {
         self.warn_log_folder(&p);
         let default = p == self.svc.paths.local_data.join("syslog");
         self.syslog.borrow_mut().folder = if default { None } else { Some(p.clone()) };
-        // A root open (or opening) is opened again off this thread, with the new log folder kept
-        // out (`paths::Root::keep_out` looks at the folders); the old one serves until then.
-        let reopen = {
+        // The open root keeps serving and is given the new list of the app's own folders, judged
+        // off this thread (`paths::Root::kept_finals` opens them): it is never opened again for
+        // this, so a root that was renamed while open, or a share that does not answer just now,
+        // never stops the servers. An open still under way is started again with the new list
+        // (nothing is served from it yet; its epoch drops the old answer).
+        let (open, reopen) = {
             let mut r = self.root.borrow_mut();
-            let reopen = r.open.is_some() || r.opening;
+            let reopen = r.open.is_none() && r.opening;
             if reopen {
-                // An open still under way is outdated by the new one (its epoch).
                 r.opening = false;
             }
-            reopen
+            (r.open.clone(), reopen)
         };
-        if reopen {
+        if let Some(root) = open {
+            let seq = {
+                let mut r = self.root.borrow_mut();
+                r.kept += 1;
+                r.kept
+            };
+            let folders = self.app_folders();
+            self.bg(move || {
+                let finals = Root::kept_finals(&folders);
+                Msg::KeptOut { seq, root, finals }
+            });
+        } else if reopen {
             self.open_root();
         }
         let v = if default { Some(None) } else { p.to_str().map(|t| Some(crate::portable::keep_root(t, self.svc.drive))) };
