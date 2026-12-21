@@ -4596,7 +4596,7 @@ dependencies = [
 [[package]]
 name = "vibeware-cli"
 version = "0.1.0"
-source = "git+https://github.com/tedkj/vibeware-cli?rev=a9bdcd9a4a732d18f990930d1c71dce21ea2d20d#a9bdcd9a4a732d18f990930d1c71dce21ea2d20d"
+source = "git+https://github.com/tedkj/vibeware-cli?rev=841830e701dec2d340a4c8cd8ed68f0d18f8b694#841830e701dec2d340a4c8cd8ed68f0d18f8b694"
 dependencies = [
  "serde",
  "serde_json",
