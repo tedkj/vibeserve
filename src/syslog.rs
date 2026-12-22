@@ -1036,10 +1036,10 @@ pub fn prune(folder: &Path, today: i64) -> (usize, usize) {
         if today - day <= KEEP_DAYS {
             continue;
         }
-        // A plain file (not a folder, not a reparse point): symlink_metadata does not follow.
+        // A file, not a folder or a link (symlink_metadata does not follow one, and a file
+        // OneDrive keeps is none).
         let Ok(md) = std::fs::symlink_metadata(e.path()) else { continue };
-        use std::os::windows::fs::MetadataExt;
-        if !md.is_file() || md.file_attributes() & 0x400 != 0 {
+        if !md.is_file() {
             continue;
         }
         if std::fs::remove_file(e.path()).is_ok() { gone += 1 } else { kept += 1 }

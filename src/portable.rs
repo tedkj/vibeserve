@@ -293,7 +293,7 @@ pub fn make_data_root(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Whether `<dir>\VibeServe-data`, or `config` or `local` right under it, is a link (a junction
-/// or a symbolic link). The shared folder checks take no link from the data folder down, but the
+/// or a symbolic link; a folder OneDrive keeps has a reparse point too, but is none). The shared folder checks take no link from the data folder down, but the
 /// top one sits above it, where they go through a junction to a local disk (a profile moved by
 /// one works), and the window writes its settings and syslog files by plain paths, which follow
 /// any of the three: so the window and the command line refuse such a link themselves, or anyone
@@ -305,8 +305,6 @@ pub fn data_root_is_link(dir: &Path) -> bool {
 /// The link `data_root_is_link` found: `<dir>\VibeServe-data` itself, or `config` or `local`
 /// right under it. None when all three are folders or missing.
 pub fn data_link(dir: &Path) -> Option<PathBuf> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     let data = dir.join(DATA);
-    [data.clone(), data.join("config"), data.join("local")].into_iter().find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0))
+    [data.clone(), data.join("config"), data.join("local")].into_iter().find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
 }
