@@ -3090,6 +3090,16 @@ impl App {
         self.read_firewall_again();
     }
 
+    /// The window got the focus: a network set to Public in Windows Settings meanwhile (no
+    /// address changes, so nothing tells) is seen, and its servers close to this PC. Only while
+    /// the last read says Private: a read that opens servers to the network can ask for the
+    /// firewall rule, and that waits for a click.
+    pub fn focused(&self) {
+        if self.read_with(false, |r| matches!(r, Some(Ok((st, _))) if st.active & crate::firewall::PRIVATE != 0)) {
+            self.read_firewall_again();
+        }
+    }
+
     /// Where a running server listens, as its card says (tests).
     pub fn bound(&self, k: Kind) -> Option<Bind> {
         self.slot(k, |sl| match &sl.phase {

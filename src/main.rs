@@ -112,11 +112,15 @@ fn main() -> Result<(), slint::PlatformError> {
     // area, once.
     let fitted = std::cell::Cell::new(false);
     {
-        use slint::winit_030::{EventResult, WinitWindowAccessor};
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
         use vibeserve::host;
-        ui.window().on_winit_window_event(move |window, _| {
+        let focused = std::rc::Rc::downgrade(&app);
+        ui.window().on_winit_window_event(move |window, event| {
             if !fitted.get() && window.with_winit_window(hwnd_of).flatten().and_then(host::fit_to_work_area).is_some() {
                 fitted.set(true);
+            }
+            if let (WindowEvent::Focused(true), Some(app)) = (event, focused.upgrade()) {
+                app.focused();
             }
             EventResult::Propagate
         });
