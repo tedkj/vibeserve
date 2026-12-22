@@ -1311,6 +1311,10 @@ impl App {
         if on {
             // Rules the helper could not set are asked for once more.
             self.fw.borrow_mut().refused = None;
+            // The network may have been set to Private or Public in Windows Settings since the
+            // last read (no address changes, so nothing tells). The server starts on what is
+            // known, and starts again if this read says otherwise (`fw_read`).
+            self.read_firewall_again();
         }
         let mut retry = None;
         if on && Self::needs_root(k) {
@@ -2248,8 +2252,13 @@ impl App {
     }
 
     fn firewall_clicked(&self) {
-        let read_failed = self.read_with(false, |r| matches!(r, Some(Err(_))));
-        if read_failed {
+        // Failed, or no Private network: read again (it may have been set to Private since).
+        let again = self.read_with(false, |r| match r {
+            Some(Err(_)) => true,
+            Some(Ok((st, _))) => st.active & crate::firewall::PRIVATE == 0,
+            None => false,
+        });
+        if again {
             self.read_firewall();
             return;
         }
@@ -2824,8 +2833,8 @@ impl App {
             Some(Ok(st)) if st.active & crate::firewall::PRIVATE == 0 && !covered => FirewallView {
                 text: s(if st.profiles.is_empty() || st.profiles.contains(',') { "No Private network: not shared".to_string() } else { format!("{} network: not shared", st.profiles) }),
                 kind: 2,
-                tip: s(format!("{not_private}. VibeServe shares on Private networks only, so here the servers listen on this PC only and other devices cannot connect. To share, set this network to Private in Windows Settings.")),
-                action: false,
+                tip: s(format!("{not_private}. VibeServe shares on Private networks only, so here the servers listen on this PC only and other devices cannot connect. To share, set this network to Private in Windows Settings, then click here.")),
+                action: true,
             },
             Some(Ok(st)) if !st.enabled => FirewallView { text: s("Firewall off"), kind: 0, tip: s(format!("Windows Firewall is off for this network ({}): other devices can connect.", st.profiles)), action: false },
             Some(Ok(st)) if st.block_all => FirewallView {
