@@ -37,7 +37,10 @@ server is in here to surprise a customer's network.
   Windows prompt.
 - Its settings live in `%APPDATA%\com.tedkj.vibeserve`. The daily syslog files, when you turn
   them on, go to `%LOCALAPPDATA%\com.tedkj.vibeserve\syslog` or a folder you pick. Its settings
-  and syslog folders are never served, even when they sit inside the root folder.
+  and syslog folders are never served, even when they sit inside the root folder. The two are
+  kept out by where they are when the root is opened. So don't rename the root folder while a
+  server runs, or pick it through a second name (a network path to this PC), when one of them
+  is inside it.
 - **Portable:** run from a USB stick (or with a file named `portable` next to the exe) it keeps
   its settings and syslog files in `VibeServe-data` beside the exe instead, and its root folder,
   unless you pick another, is `VibeServe-shared` beside the exe (outside `VibeServe-data`, so the
