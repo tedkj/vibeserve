@@ -1218,8 +1218,8 @@ impl FileLog {
         self.full.load(Ordering::Relaxed)
     }
 
-    /// Lines not written: the writer fell behind, or a write to the file failed with them still
-    /// in its buffer.
+    /// Lines not written: the writer fell behind, a write to the file failed with them still in
+    /// its buffer, or the file could not be opened for them.
     pub fn behind(&self) -> u64 {
         self.behind.load(Ordering::Relaxed)
     }
@@ -1337,6 +1337,7 @@ fn file_writer(folder: PathBuf, limits: FileLimits, rx: std::sync::mpsc::Receive
                     out = Some((name.clone(), std::io::BufWriter::with_capacity(64 * 1024, f), len));
                 }
                 Err(e) => {
+                    behind.fetch_add(1, Ordering::Relaxed);
                     fail(format!("{}: {e}", crate::text::clean_path(&path)), &mut state);
                     continue;
                 }
