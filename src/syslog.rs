@@ -1247,6 +1247,8 @@ fn lines_held(w: &std::io::BufWriter<std::fs::File>) -> u64 {
 
 fn file_writer(folder: PathBuf, limits: FileLimits, rx: std::sync::mpsc::Receiver<(u64, String)>, queued: Arc<AtomicUsize>, behind: Arc<AtomicU64>, told: Box<dyn Fn(FileState) + Send>) {
     use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
     let mut state = FileState::Off;
     let set = |s: FileState, state: &mut FileState| {
         if *state != s {
@@ -1326,7 +1328,9 @@ fn file_writer(folder: PathBuf, limits: FileLimits, rx: std::sync::mpsc::Receive
             flush(&mut out, &mut state);
             out = None;
             let path = folder.join(&name);
-            let opened = std::fs::create_dir_all(&folder).and_then(|_| std::fs::OpenOptions::new().append(true).create(true).open(&path));
+            // Shared for reading and writing, not for deleting: a file deleted or renamed while it
+            // is open would take every line until midnight with it.
+            let opened = std::fs::create_dir_all(&folder).and_then(|_| std::fs::OpenOptions::new().append(true).create(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&path));
             match opened {
                 Ok(f) => {
                     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
