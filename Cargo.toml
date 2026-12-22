@@ -48,7 +48,7 @@ minisign-verify = "0.3"
 # The command line's shared plumbing (cli_core, cli_guard): one library for every VibeWare app.
 # A path while the library is unpublished; a pinned commit of its repository from the first
 # release that uses it.
-vibeware-cli = { git = "https://github.com/tedkj/vibeware-cli", rev = "841830e701dec2d340a4c8cd8ed68f0d18f8b694", default-features = false }
+vibeware-cli = { git = "https://github.com/tedkj/vibeware-cli", rev = "e7c3763ce8aa3ab3a881965813104039f2d36947", default-features = false }
 # Gdi and Dwm: the window fitted into its monitor's work area at start.
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
