@@ -773,8 +773,9 @@ enum Got {
 }
 
 /// Read one head: it must be whole within `limit` of its first wait (idle between requests and
-/// slowloris alike). `carry` holds bytes that arrived past the previous request.
-fn read_head(s: &mut TcpStream, carry: &mut Vec<u8>, limit: Duration) -> Got {
+/// slowloris alike). `carry` holds bytes that arrived past the previous request. `began` is set to
+/// the moment the request's first byte came (left alone when `carry` already held it).
+fn read_head(s: &mut TcpStream, carry: &mut Vec<u8>, limit: Duration, began: &mut (u64, Instant)) -> Got {
     let deadline = Instant::now() + limit;
     let mut buf = std::mem::take(carry);
     let mut chunk = [0u8; 4096];
@@ -797,7 +798,12 @@ fn read_head(s: &mut TcpStream, carry: &mut Vec<u8>, limit: Duration) -> Got {
         let _ = s.set_read_timeout(Some(left.max(Duration::from_millis(1))));
         match s.read(&mut chunk) {
             Ok(0) => return Got::Closed,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                if buf.iter().all(|b| b.is_ascii_whitespace()) {
+                    *began = (crate::host::now_filetime(), Instant::now());
+                }
+                buf.extend_from_slice(&chunk[..n])
+            }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(_) => return Got::Closed,
         }
@@ -812,12 +818,16 @@ fn connection(mut s: TcpStream, peer: SocketAddr, share: &Share, tuning: Tuning,
         if stop.stopped() {
             return;
         }
-        let at = crate::host::now_filetime();
-        let t0 = Instant::now();
+        let waited = (crate::host::now_filetime(), Instant::now());
+        let mut began = waited;
+        let got = read_head(&mut s, &mut carry, tuning.idle, &mut began);
+        // Logged from when the request came, not from when the wait for it began, unless the wait
+        // is what the row is about (408).
+        let (at, t0) = if matches!(got, Got::Slow(_)) { waited } else { began };
         let log = |request: String, bytes: u64, result: String, outcome: Outcome| {
             report.entry(Kind::Http, Entry { at, peer, request, bytes, result, outcome, duration: t0.elapsed() });
         };
-        let head = match read_head(&mut s, &mut carry, tuning.idle) {
+        let head = match got {
             Got::Head(h) => h,
             Got::Closed => return,
             Got::Slow(n) => {
