@@ -240,6 +240,12 @@ pub fn shared_is_link(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(SHARED)).is_ok_and(|m| m.file_type().is_symlink())
 }
 
+/// Whether `root` names `<dir>\VibeServe-shared` (any case).
+pub fn is_shared(dir: &Path, root: &Path) -> bool {
+    let own = dir.join(SHARED);
+    root.components().count() == own.components().count() && root.components().zip(own.components()).all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+}
+
 /// The window's words when `shared_is_link` refuses the default root.
 pub const SHARED_LINK: &str = "VibeServe-shared beside the exe leads elsewhere through a link, so it is not served: pick the folder you want as the root.";
 

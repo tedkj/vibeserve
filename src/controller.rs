@@ -1667,7 +1667,8 @@ impl App {
         let portable = self.svc.mode.dir().map(Path::to_path_buf);
         self.bg(move || {
             // A portable copy's default root that is a link is never followed, nor made through.
-            if create && portable.as_deref().is_some_and(crate::portable::shared_is_link) {
+            // Judged by the path: the settings on a stick may name that same folder as the root.
+            if portable.as_deref().is_some_and(|d| crate::portable::is_shared(d, &path) && crate::portable::shared_is_link(d)) {
                 return Msg::RootOpened { epoch, res: Err(crate::portable::SHARED_LINK.to_string()) };
             }
             // A file named as the root means its folder (the one normaliser for input).
