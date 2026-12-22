@@ -1771,7 +1771,11 @@ fn allow_cmd(server: Kind, port: u16, udp: bool, tcp: bool, s: &Services) -> Out
     // often write, the place the installer refuses for that reason: a rule that outlives the
     // window must not name an exe another account could replace. The window's own prompt still
     // serves it (its rules go when the window closes).
-    if s.portable.is_some() && !in_profile(&exe, &s.paths.profile) {
+    // `exe` is where Windows says the file really is, so a user folder moved by a junction is
+    // compared by where it really is too (looked up on a fixed drive only).
+    let profile = &s.paths.profile;
+    let inside = in_profile(&exe, profile) || (crate::dialogs::local_fixed(profile) && in_profile(&exe, &crate::portable::final_path(profile)));
+    if s.portable.is_some() && !inside {
         return Outcome::fail(Failure::refused("This portable VibeServe is not inside your user folder, where another account may be able to replace VibeServe.exe, so no lasting rule names it. The window's own firewall prompt still works: its rules go when the window closes.", "exe_refused"));
     }
     let Some((pid, started)) = s.sys.processes_of(&exe).and_then(|p| p.found.first().copied()) else {
