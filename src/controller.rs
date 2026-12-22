@@ -1861,7 +1861,8 @@ impl App {
                 Ok((_, rules)) if !f.stale_done => rules.iter().filter(|r| crate::firewall::stale(r, &crate::firewall::alive)).count(),
                 _ => 0,
             };
-            f.stale_done = true;
+            // A read that failed looked at no rule: the next one that works does.
+            f.stale_done |= res.is_ok();
             stale
         };
         {
