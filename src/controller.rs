@@ -2834,6 +2834,8 @@ impl App {
         let needed = KINDS.iter().any(|&k| self.slot(k, |sl| sl.live()) && self.need_shown(k) == Need::Rule);
         let covered = KINDS.iter().any(|&k| self.slot(k, |sl| sl.live()) && self.need_shown(k) == Need::Covered);
         let blocked = KINDS.iter().any(|&k| self.blocked(k));
+        // The helper could not set the rule of a server that is on (its card says so too).
+        let refused = self.fw.borrow().session.is_some() && self.fw_refused() && KINDS.iter().any(|&k| self.slot(k, |sl| sl.live()) && self.need_shown(k) == Need::Rule && !self.fw_holds(k));
         let not_private = self.not_private();
         // The status the window shows (never "unknown" while a socket beyond this PC is
         // bound), copied out of `Net`'s lock.
@@ -2874,6 +2876,7 @@ impl App {
                 tip: s(format!("{BLOCKED} It beats any rule that lets them in. {}", if needed && f.session.is_none() { "Click to allow, and tick the box that removes it (Windows asks)." } else { "Delete it or turn it off in Windows Firewall's inbound rules, then click here." })),
                 action: true,
             },
+            Some(Ok(_)) if refused => FirewallView { text: s("Firewall may block devices"), kind: 2, tip: s("Windows Firewall did not take the rule for a server that is on, so other devices may not reach it. Turn that server off and on to try again."), action: false },
             Some(Ok(_)) if f.session.is_some() && held > 0 => FirewallView { text: s("Firewall rule active"), kind: 1, tip: s(format!("VibeServe's rule lets in {held} port{} from your local subnet, on Private networks only, for this program only. It goes when the servers stop.", if held == 1 { "" } else { "s" })), action: false },
             Some(Ok(_)) if f.session.is_some() => FirewallView { text: s("Firewall: allowed"), kind: 0, tip: s("The helper is ready: a server you turn on gets its rule without another prompt."), action: false },
             Some(Ok(_)) if f.launching => FirewallView { text: s("Firewall: waiting for Windows…"), kind: 0, tip: s("Windows asks whether VibeServe may change the firewall."), action: false },
