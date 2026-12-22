@@ -129,8 +129,9 @@ invisible character, such as a bidi override or a zero-width space, written as `
 `escaped: true`, so nothing hides), capped (message 512 characters, 8 192 with `--full`), UDP rows are marked `spoofable`,
 and `summary` speaks only in counts, times, severities and source addresses. A log holds whatever
 your devices sent, passwords in config dumps included. It reads at most 2 GiB per call and stops at
-`--max` (110 s by default; then `partial`, with what was read), and only what the window logged to file: Log to file is
-off by default.
+`--max` (110 s by default; then `partial`, with what was read). A day's file it could not read (kept
+only in the cloud, or held by another program) makes the answer `partial` too, state
+`files_not_read`. It reads only what the window logged to file: Log to file is off by default.
 
 A real run against a test folder (its path shortened), trimmed where it says `...`:
 
