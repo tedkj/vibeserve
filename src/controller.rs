@@ -149,6 +149,10 @@ pub struct Services {
     pub root_alive: Arc<dyn Fn(&Root) -> bool + Send + Sync>,
 }
 
+/// A server's words while a block rule for this exe covers its port (Windows adds one when its own
+/// prompt for VibeServe is dismissed).
+const BLOCKED: &str = "Windows' own block rule for VibeServe still blocks other devices.";
+
 /// What a portable copy leaves on the PC anyway, said in its chip's tip.
 pub const PORTABLE_TRACE: &str = "Nothing goes to this PC's profile or registry but the firewall rules the servers ask for while they run (removed when they stop), and Windows still records that a program ran (Prefetch, recent-programs lists).";
 
@@ -2145,10 +2149,16 @@ impl App {
                     f.refused = None;
                 }
                 if reply.blocks > 0 {
+                    // Gone from the read held too, so the window does not say they still block
+                    // until the next one is in.
+                    if let Some(Ok((_, rules))) = &mut lock(&self.sh.net).read {
+                        rules.retain(|r| !crate::firewall::blocks_this_exe(r, &self.sh.exe));
+                    }
                     self.toast(&format!("Removed {} Windows block rule{} for VibeServe.", reply.blocks, if reply.blocks == 1 { "" } else { "s" }), ToastKind::Ok, None);
                 }
-                // The rules changed (ours added, block rules gone): read them again.
-                self.read_firewall_again();
+                // The rules changed (ours added, block rules gone): read them anew (a read under
+                // way may have looked before the change).
+                self.read_firewall();
             }
             Err(Launch::Declined) => {
                 self.fw.borrow_mut().declined = true;
@@ -2166,6 +2176,13 @@ impl App {
         let mine: Vec<(bool, u16)> = self.ports_of(k);
         let f = self.fw.borrow();
         mine.iter().all(|(t, p)| f.held.iter().any(|w| w.tcp == *t && w.port == *p))
+    }
+
+    /// A live server's port is covered by a block rule for this exe, on the read the window
+    /// shows: devices stay blocked whatever rule lets it in.
+    fn blocked(&self, k: Kind) -> bool {
+        let ports = self.ports_of(k);
+        self.slot(k, |sl| sl.live()) && matches!(self.need_shown(k), Need::Rule | Need::Covered) && self.read_with(true, |r| crate::firewall::blocked_now(r, &self.sh.exe, &ports))
     }
 
     /// The rules wanted now are the ones the helper last could not set.
@@ -2269,6 +2286,9 @@ impl App {
         };
         if needed && !session && !launching {
             self.open_consent();
+        } else if KINDS.iter().any(|&k| self.blocked(k)) {
+            // The block rule may be gone since (deleted in Windows).
+            self.read_firewall();
         }
     }
 
@@ -2642,7 +2662,9 @@ impl App {
             Need::BlockAll => ("Windows Firewall blocks all incoming connections on this network: other devices cannot connect (Windows Security, Firewall).".into(), 3),
             Need::ReadFailed(_) => ("Windows Firewall's state could not be read, so it listens on this PC only until it can be: VibeServe shares on Private networks only.".into(), 3),
             Need::Public => (format!("{}, so it listens on this PC only: VibeServe shares on Private networks only.", self.not_private()), 3),
-            // Not while the question is open: only once it was answered without a rule.
+            // Not while the question is open: only once it was answered.
+            Need::Covered if self.blocked(k) => (BLOCKED.into(), 2),
+            Need::Rule if (session || settled) && self.blocked(k) => (BLOCKED.into(), 2),
             Need::Rule if (!session && settled) || refused => ("Other devices may be blocked by Windows Firewall.".into(), 2),
             _ => (String::new(), 0),
         }
@@ -2810,6 +2832,7 @@ impl App {
         let any_live = KINDS.iter().any(|&k| self.slot(k, |sl| sl.live()));
         let needed = KINDS.iter().any(|&k| self.slot(k, |sl| sl.live()) && self.need_shown(k) == Need::Rule);
         let covered = KINDS.iter().any(|&k| self.slot(k, |sl| sl.live()) && self.need_shown(k) == Need::Covered);
+        let blocked = KINDS.iter().any(|&k| self.blocked(k));
         let not_private = self.not_private();
         // The status the window shows (never "unknown" while a socket beyond this PC is
         // bound), copied out of `Net`'s lock.
@@ -2842,6 +2865,13 @@ impl App {
                 kind: 3,
                 tip: s(format!("\"Block all incoming connections\" is on for this network ({}): no rule can let other devices in. Servers still answer this PC.", st.profiles)),
                 action: false,
+            },
+            // While the question is open or Windows asks, the states below say so.
+            Some(Ok(_)) if blocked && !f.asking && !f.launching => FirewallView {
+                text: s("Firewall still blocks devices"),
+                kind: 2,
+                tip: s(format!("{BLOCKED} It beats any rule that lets them in. {}", if needed && f.session.is_none() { "Click to allow, and tick the box that removes it (Windows asks)." } else { "Delete it or turn it off in Windows Firewall's inbound rules, then click here." })),
+                action: true,
             },
             Some(Ok(_)) if f.session.is_some() && held > 0 => FirewallView { text: s("Firewall rule active"), kind: 1, tip: s(format!("VibeServe's rule lets in {held} port{} from your local subnet, on Private networks only, for this program only. It goes when the servers stop.", if held == 1 { "" } else { "s" })), action: false },
             Some(Ok(_)) if f.session.is_some() => FirewallView { text: s("Firewall: allowed"), kind: 0, tip: s("The helper is ready: a server you turn on gets its rule without another prompt."), action: false },
@@ -2901,7 +2931,7 @@ impl App {
         parts.push(root);
         let fw = {
             let f = self.fw.borrow();
-            if f.session.is_some() && !f.held.is_empty() { "firewall rule active".to_string() } else { String::new() }
+            if f.session.is_some() && !f.held.is_empty() && !KINDS.iter().any(|&k| self.blocked(k)) { "firewall rule active".to_string() } else { String::new() }
         };
         if !fw.is_empty() {
             parts.push(fw);

@@ -511,6 +511,23 @@ pub fn blocks_this_exe(r: &Rule, exe: &Path) -> bool {
     r.inbound && !r.allow && r.enabled && same_app(&r.app, exe)
 }
 
+/// An enabled block rule for this exe covers one of these (TCP?, port) pairs on one of
+/// `profiles`, from any address: devices stay blocked whatever allow rule there is.
+pub fn blocked(rules: &[Rule], exe: &Path, ports: &[(bool, u16)], profiles: i32) -> bool {
+    rules.iter().filter(|r| blocks_this_exe(r, exe) && r.profiles & profiles != 0 && any_remote(&r.remote)).any(|r| ports.iter().any(|&(tcp, p)| (r.protocol == if tcp { 6 } else { 17 } || r.protocol == 256) && port_in(&r.ports, p)))
+}
+
+/// `blocked` on the networks this computer is on, as `need_of` judges them.
+pub fn blocked_now(read: Option<&FwRead>, exe: &Path, ports: &[(bool, u16)]) -> bool {
+    matches!(read, Some(Ok((st, rules))) if blocked(rules, exe, ports, if st.active & PRIVATE != 0 { PRIVATE } else { st.active }))
+}
+
+/// A rule's remote addresses take in the whole local subnet.
+fn any_remote(r: &str) -> bool {
+    let r = r.trim();
+    r.is_empty() || r == "*" || r.eq_ignore_ascii_case("any") || r.eq_ignore_ascii_case("LocalSubnet")
+}
+
 fn port_in(ports: &str, port: u16) -> bool {
     let p = ports.trim();
     if p.is_empty() || p == "*" || p.eq_ignore_ascii_case("any") {
@@ -526,12 +543,8 @@ fn port_in(ports: &str, port: u16) -> bool {
 /// `port` (from any address on the local subnet at least) for every active profile: no rule
 /// needed, no prompt.
 pub fn allowed_already(rules: &[Rule], exe: &Path, port: u16, protocol: i32, active_profiles: i32) -> bool {
-    let remote_ok = |r: &str| {
-        let r = r.trim();
-        r.is_empty() || r == "*" || r.eq_ignore_ascii_case("any") || r.eq_ignore_ascii_case("LocalSubnet")
-    };
     rules.iter().any(|r| {
-        r.inbound && r.allow && r.enabled && !is_ours(r) && same_app(&r.app, exe) && (r.protocol == protocol || r.protocol == 256) && port_in(&r.ports, port) && remote_ok(&r.remote) && (r.profiles & active_profiles) == active_profiles
+        r.inbound && r.allow && r.enabled && !is_ours(r) && same_app(&r.app, exe) && (r.protocol == protocol || r.protocol == 256) && port_in(&r.ports, port) && any_remote(&r.remote) && (r.profiles & active_profiles) == active_profiles
     })
 }
 

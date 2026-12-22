@@ -1377,9 +1377,11 @@ fn reach_word(n: &Need) -> &'static str {
     }
 }
 
-/// A reach in words, for `summary`.
-fn reach_words(reach: &str, rule_active: bool) -> &'static str {
+/// A reach in words, for `summary`. `blocked`: a block rule for the window's exe covers the
+/// server's port, which beats whatever rule lets it in.
+fn reach_words(reach: &str, rule_active: bool, blocked: bool) -> &'static str {
     match (reach, rule_active) {
+        ("rule_needed" | "covered", _) if blocked => "blocked by Windows' own block rule for VibeServe.exe",
         ("rule_needed", true) => "let in by VibeServe's own rule",
         ("rule_needed", false) => "needs VibeServe's own rule (the window asks for it when the server starts)",
         ("covered", _) => "let in by a rule of the person's",
@@ -1452,7 +1454,8 @@ fn status_cmd(s: &Services, call: &Call, off_pc: bool) -> J {
             let proto = ports.iter().map(|(t, p)| format!("{} {p}", if *t { "TCP" } else { "UDP" })).collect::<Vec<_>>().join(" and ");
             words.push(format!("{name} on {proto} ({})", if listening == "network" { "listening beyond this PC" } else { "this PC only" }));
         }
-        reaches.push(format!("{name} {}", reach_words(reach, rule_active)));
+        let blocked = s.window_exe.as_ref().is_some_and(|exe| firewall::blocked_now(Some(&fw), exe, &ports));
+        reaches.push(format!("{name} {}", reach_words(reach, rule_active, blocked)));
         servers.push(obj! {
             "server" => key, "port" => u32::from(sp.port), "bind" => shown_bind(&sp.bind, private), "protocols" => protocols, "serving" => serving, "listening" => listening,
             "held_by" => held_by, "held_by_total" => held_total, "reach" => reach, "rule_active" => rule_active,
@@ -1814,6 +1817,7 @@ fn allow_cmd(server: Kind, port: u16, udp: bool, tcp: bool, s: &Services) -> Out
     }
     let name = purpose.words();
     let summary = match (added, failed) {
+        (_, 0) if firewall::blocked(&existing, &exe, &firewall::ports_for(server, Some(port), udp, tcp), firewall::PRIVATE) => format!("Windows' own block rule for VibeServe.exe still blocks devices from the {name} server, and it beats any allow rule: delete it or turn it off in Windows Firewall's inbound rules ({added} rule{} added). The rules stay after the window closes, unless its own firewall prompt was allowed too (its helper then removes them with its own), until a window starting later removes them (Windows then asks for administrator rights).", if added == 1 { "" } else { "s" }),
         (_, 0) => format!("The {name} server's port is open to the local subnet on Private networks for VibeServe.exe ({added} rule{} added). The rules stay after the window closes, unless its own firewall prompt was allowed too (its helper then removes them with its own), until a window starting later removes them (Windows then asks for administrator rights).", if added == 1 { "" } else { "s" }),
         _ => format!("{failed} of the {name} server's rules could not be added; {added} went in."),
     };
