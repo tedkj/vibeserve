@@ -752,6 +752,7 @@ pub struct App {
     /// The last writer let go and maybe still writing out its queue: the next one waits for it,
     /// and so does exit (bounded).
     file_retired: RefCell<Option<std::thread::JoinHandle<()>>>,
+    pending_stops: RefCell<Vec<std::thread::JoinHandle<()>>>,
     tftp_share: Arc<Share>,
     http_share: Arc<Share>,
     logs: [Rc<EntryModel>; 2],
@@ -833,6 +834,7 @@ impl App {
             }),
             file: Arc::new(Mutex::new(None)),
             file_retired: RefCell::new(None),
+            pending_stops: RefCell::new(Vec::new()),
             tftp_share: Share::new(None, false),
             http_share: Share::new(None, false),
             logs: [Rc::new(EntryModel { log: RefCell::new(Log::new(LOG_CAP)), notify: ModelNotify::default() }), Rc::new(EntryModel { log: RefCell::new(Log::new(LOG_CAP)), notify: ModelNotify::default() })],
@@ -1002,6 +1004,10 @@ impl App {
 
     /// Run `work` off the UI thread; its message comes back through the inbox.
     fn bg(&self, work: impl FnOnce() -> Msg + Send + 'static) {
+        self.worker(work);
+    }
+
+    fn worker(&self, work: impl FnOnce() -> Msg + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
         let inbox = self.inbox.clone();
         let n = self.in_flight.clone();
         n.fetch_add(1, Ordering::SeqCst);
@@ -1013,6 +1019,7 @@ impl App {
         if spawned.is_err() {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
+        spawned.ok()
     }
 
     /// Workers still out (tests wait until none are).
@@ -1205,7 +1212,8 @@ impl App {
             })
         });
         // The receivers hand their last batches to the writer until they stop.
-        for t in &stops {
+        // A server switched off just before exit may still be sending its last batch.
+        for t in stops.iter().chain(self.pending_stops.borrow().iter()) {
             crate::syslog::wait_for(t, deadline);
         }
         let writer = lock(&self.file).take().and_then(FileLog::retire);
@@ -1519,10 +1527,14 @@ impl App {
         if let Some(live) = srv {
             // Joining the server's threads takes a moment (transfers end, temp files go).
             let delay = self.svc.tuning.stop_delay;
-            self.bg(move || {
+            if let Some(t) = self.worker(move || {
                 let left = live.stop(delay);
                 Msg::Stopped { kind: k, epoch, left }
-            });
+            }) {
+                let mut stops = self.pending_stops.borrow_mut();
+                stops.retain(|t| !t.is_finished());
+                stops.push(t);
+            }
         }
         self.sync_rules();
     }
