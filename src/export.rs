@@ -90,26 +90,30 @@ pub fn csv_field(s: &str, sep: char) -> String {
     }
 }
 
+/// Format the header and then one row at a time, so saving a full view does not
+/// keep a second copy of all the text (or twice that for quotes in CSV).
+pub(crate) fn lines<'a>(rows: impl Iterator<Item = &'a Message>, csv: Option<Locale>) -> impl Iterator<Item = String> {
+    let sep = csv.map_or_else(|| "\t".to_string(), |loc| loc.list.to_string());
+    let header = match csv {
+        Some(loc) => String::from('\u{FEFF}') + &COLUMNS.iter().map(|c| csv_field(c, loc.list)).collect::<Vec<_>>().join(&sep),
+        None => COLUMNS.join(&sep),
+    };
+    let body = rows.map(move |m| match csv {
+        Some(loc) => fields(m, loc.decimal).iter().map(|f| csv_field(f, loc.list)).collect::<Vec<_>>().join(&sep),
+        None => fields(m, '.').map(|f| f.replace('\t', " ")).join(&sep),
+    });
+    std::iter::once(header).chain(body).map(|mut line| {
+        line.push_str("\r\n");
+        line
+    })
+}
+
 /// The rows as CSV (UTF-8 with a BOM, CRLF lines, a header).
 pub fn csv(rows: &[&Message], loc: Locale) -> String {
-    let sep = loc.list.to_string();
-    let mut out = String::from('\u{FEFF}');
-    out.push_str(&COLUMNS.iter().map(|c| csv_field(c, loc.list)).collect::<Vec<_>>().join(&sep));
-    out.push_str("\r\n");
-    for m in rows {
-        out.push_str(&fields(m, loc.decimal).iter().map(|f| csv_field(f, loc.list)).collect::<Vec<_>>().join(&sep));
-        out.push_str("\r\n");
-    }
-    out
+    lines(rows.iter().copied(), Some(loc)).collect()
 }
 
 /// The rows as plain text: one tab-separated line each, a header first.
 pub fn text(rows: &[&Message]) -> String {
-    let mut out = COLUMNS.join("\t");
-    out.push_str("\r\n");
-    for m in rows {
-        out.push_str(&fields(m, '.').map(|f| f.replace('\t', " ")).join("\t"));
-        out.push_str("\r\n");
-    }
-    out
+    lines(rows.iter().copied(), None).collect()
 }

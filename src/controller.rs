@@ -2604,9 +2604,15 @@ impl App {
         let rows: Vec<Message> = model.store.borrow().shown().into_iter().cloned().collect();
         let locale = self.svc.locale;
         self.bg(move || {
-            let refs: Vec<&Message> = rows.iter().collect();
-            let body = if csv { crate::export::csv(&refs, locale) } else { crate::export::text(&refs) };
-            Msg::Saved(crate::prefs::write_atomic(&path, body.as_bytes()).map(|_| (path, rows.len())).map_err(|e| e.to_string()))
+            use std::io::{BufWriter, Write};
+            let result = crate::prefs::write_atomic_with(&path, |file| {
+                let mut out = BufWriter::new(file);
+                for line in crate::export::lines(rows.iter(), csv.then_some(locale)) {
+                    out.write_all(line.as_bytes())?;
+                }
+                out.flush()
+            });
+            Msg::Saved(result.map(|_| (path, rows.len())).map_err(|e| e.to_string()))
         });
     }
 

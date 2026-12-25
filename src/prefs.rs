@@ -115,6 +115,11 @@ pub fn read<T: DeserializeOwned + Default>(path: &Path) -> std::io::Result<T> {
 /// folder's attributes and ACL, as before.
 pub fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    write_atomic_with(path, |file| file.write_all(body))
+}
+
+/// Save view writes one line at a time to the same kind of temporary file.
+pub(crate) fn write_atomic_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -128,7 +133,7 @@ pub fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let r = file.write_all(body).and_then(|_| file.sync_all());
+    let r = write(&mut file).and_then(|_| file.sync_all());
     drop(file);
     let r = r.and_then(|_| std::fs::rename(&tmp, path));
     if r.is_err() {
