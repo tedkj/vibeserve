@@ -266,7 +266,7 @@ export component SyslogPane inherits Rectangle {
                     IconButton {
                         icon: Icons.trash;
                         label: "Clear syslog";
-                        tooltip: root.log-to-file ? "Clear the messages in the window (the log file keeps them)" : "Clear the messages in the window. Log to file is off, so they are gone for good";
+                        tooltip: "Clear the window. Existing log files stay unchanged.";
                         inert: root.inert;
                         clicked => { root.clear(); }
                     }
