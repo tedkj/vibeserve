@@ -18,6 +18,8 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 /// The window keeps at most this much of one message (all its text fields together); the log
 /// file keeps it whole, up to `MAX_MESSAGE`.
 pub const WINDOW_MAX: usize = 8 * 1024;
+// Every field boundary in a stored message must fit in its offset.
+const _: () = assert!(WINDOW_MAX <= u16::MAX as usize);
 /// More than this many messages in one second are dropped (and counted). A sender alone in the
 /// second gets all of it but a tenth; with others heard, one sender gets at most half, so a
 /// single chatty or broken device cannot crowd out the rest (`Rate`).
@@ -67,7 +69,7 @@ pub struct Message {
     /// device time, host, app, procid, msgid, structured data, message, one after the other.
     text: Box<str>,
     /// Where each field but the message ends in `text` (offsets made from `text` itself).
-    ends: [u32; 6],
+    ends: [u16; 6],
 }
 
 impl Message {
@@ -77,12 +79,12 @@ impl Message {
         let fields = [&p.device_time, &p.host, &p.app, &p.procid, &p.msgid, &p.sd, &p.msg];
         let whole: usize = fields.iter().map(|f| f.len()).sum();
         let mut text = String::with_capacity(whole.min(WINDOW_MAX));
-        let mut ends = [0u32; 6];
+        let mut ends = [0u16; 6];
         for (i, f) in fields.iter().enumerate() {
             let room = WINDOW_MAX - text.len();
             text.push_str(&f[..f.floor_char_boundary(room.min(f.len()))]);
             if i < 6 {
-                ends[i] = text.len() as u32;
+                ends[i] = text.len() as u16;
             }
         }
         let trimmed = text.len() < whole;
