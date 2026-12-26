@@ -103,9 +103,15 @@ const FULL_CAPS: [usize; 7] = [64, 255, 128, 128, 128, 2048, 8192];
 /// A row's text fields, in order (`syslog::Parsed`'s).
 const FIELDS: [&str; 7] = ["device_time", "host", "app", "procid", "msgid", "sd", "message"];
 
+// Share the allocation code across the command line's many literal field names.
+#[inline(never)]
+fn field_name(key: &str) -> String {
+    key.to_owned()
+}
+
 /// An object in the order written.
 macro_rules! obj {
-    ($($k:literal => $v:expr),* $(,)?) => { J::Obj(vec![$(($k.to_string(), J::from($v))),*]) };
+    ($($k:literal => $v:expr),* $(,)?) => { J::Obj(vec![$((field_name($k), J::from($v))),*]) };
 }
 
 // ---------- the command table (what the parser takes and help says) ----------
@@ -2185,6 +2191,16 @@ struct Collapse {
     rows_total: u64,
 }
 
+// File timestamps have a fixed width. Reuse their storage when the range grows.
+fn include_time(first: &mut Option<String>, last: &mut Option<String>, time: &str) {
+    if first.as_deref().is_none_or(|old| time < old) {
+        time.clone_into(first.get_or_insert_with(String::new));
+    }
+    if last.as_deref().is_none_or(|old| time > old) {
+        time.clone_into(last.get_or_insert_with(String::new));
+    }
+}
+
 impl Collapse {
     fn new(limit: usize, full: bool) -> Collapse {
         Collapse { limit, caps: if full { FULL_CAPS } else { CAPS }, hasher: Default::default(), runs: HashMap::new(), order: BTreeMap::new(), kept: BinaryHeap::new(), seq: 0, rows_total: 0 }
@@ -2215,10 +2231,14 @@ impl Collapse {
             && *hh == hash
         {
             row.count += 1;
-            row.last = l.received.to_string();
-            self.order.remove(&row.seq);
-            row.seq = now;
-            self.order.insert(now, key);
+            l.received.clone_into(&mut row.last);
+            // The only active source is already the newest. Its position stays
+            // valid when the next source joins, and close assigns its own sequence.
+            if self.order.len() > 1 {
+                self.order.remove(&row.seq);
+                row.seq = now;
+                self.order.insert(now, key);
+            }
             return;
         }
         if let Some((_, old)) = self.runs.remove(&key) {
@@ -2259,7 +2279,8 @@ impl Collapse {
     /// The kept rows, newest first.
     fn rows(self) -> (Vec<Row>, u64) {
         let mut v: Vec<Row> = self.kept.into_iter().map(|k| k.0.0).collect();
-        v.sort_by(|a, b| (&b.last, b.seq).cmp(&(&a.last, a.seq)));
+        // Closing gives every row a distinct sequence number, even at the same time.
+        v.sort_unstable_by(|a, b| (&b.last, b.seq).cmp(&(&a.last, a.seq)));
         (v, self.rows_total)
     }
 }
@@ -2457,12 +2478,7 @@ fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J>
                 t.unreadable += 1;
                 return;
             };
-            if oldest.as_deref().is_none_or(|o| l.received < o) {
-                oldest = Some(l.received.to_string());
-            }
-            if newest.as_deref().is_none_or(|o| l.received > o) {
-                newest = Some(l.received.to_string());
-            }
+            include_time(&mut oldest, &mut newest, l.received);
             if since_text.as_deref().is_some_and(|st| l.received < st) {
                 return;
             }
@@ -2491,12 +2507,7 @@ fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J>
             } else {
                 t.other_sources += 1;
             }
-            if t.first.as_deref().is_none_or(|x| l.received < x) {
-                t.first = Some(l.received.to_string());
-            }
-            if t.last.as_deref().is_none_or(|x| l.received > x) {
-                t.last = Some(l.received.to_string());
-            }
+            include_time(&mut t.first, &mut t.last, l.received);
             c.add(&l, &p, lossy);
         };
         let r = each_line(&mut file, left, skip_first, deadline, &mut t, &mut take);
@@ -2530,16 +2541,18 @@ fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J>
     let mut used = 0usize;
     let mut out_rows = Vec::new();
     let mut left_out = 0u64;
-    for r in &rows {
-        if used + r.text_len() > budget {
+    for r in rows {
+        let len = r.text_len();
+        if used + len > budget {
             left_out += 1;
             continue;
         }
-        used += r.text_len();
+        used += len;
+        let [device_time, host, app, procid, msgid, sd, message] = r.fields;
         let mut o = obj! {
             "first" => stamp_rfc3339(&r.first), "last" => stamp_rfc3339(&r.last), "count" => r.count, "source" => r.source.to_string(), "transport" => if r.tcp { "tcp" } else { "udp" }, "spoofable" => !r.tcp,
             "facility" => syslog::facility_name(r.facility), "severity" => syslog::severity_name(r.severity),
-            "device_time" => r.fields[0].clone(), "host" => r.fields[1].clone(), "app" => r.fields[2].clone(), "procid" => r.fields[3].clone(), "msgid" => r.fields[4].clone(), "sd" => r.fields[5].clone(), "message" => r.fields[6].clone(),
+            "device_time" => device_time, "host" => host, "app" => app, "procid" => procid, "msgid" => msgid, "sd" => sd, "message" => message,
             "cut" => J::Arr(r.cut.iter().map(|f| J::from(*f)).collect()), "escaped" => r.escaped,
         };
         if r.lossy {
@@ -2549,8 +2562,9 @@ fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J>
     }
     let listed = out_rows.len();
     let by_sev: Vec<(String, J)> = syslog::SEVERITIES.iter().enumerate().map(|(i, n)| (n.to_string(), J::from(t.by_severity[i]))).collect();
-    let mut srcs: Vec<(IpAddr, (u64, u64))> = t.sources.iter().map(|(a, n)| (*a, *n)).collect();
-    srcs.sort_by(|a, b| (b.1.0 + b.1.1).cmp(&(a.1.0 + a.1.1)).then_with(|| a.0.cmp(&b.0)));
+    let mut srcs: Vec<(IpAddr, (u64, u64))> = t.sources.into_iter().collect();
+    // The address breaks every tie between equal counts.
+    srcs.sort_unstable_by(|a, b| (b.1.0 + b.1.1).cmp(&(a.1.0 + a.1.1)).then_with(|| a.0.cmp(&b.0)));
     // Past SOURCES_CAP distinct addresses (spoofed UDP has no end of them) the rest are counted
     // together, in sources_uncounted.
     let sources_total = srcs.len() as u64;
@@ -2563,7 +2577,7 @@ fn syslog_cmd(q: &SyslogLine, s: &Services, now: i64, call: &Call) -> Outcome<J>
         (Some(st), None) => format!("since {}", minutes(st)),
         (None, None) => String::new(),
     };
-    let plural = |n: u64, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
+    let plural = |n: u64, one: &'static str, many: &'static str| if n == 1 { one } else { many };
     let mut sum = if chosen.is_empty() {
         match (log.files.is_empty(), log.to_file) {
             (true, false) => format!("No syslog file {range_words}: Log to file is off in the window."),
