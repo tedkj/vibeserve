@@ -1,0 +1,8 @@
+# Read by `cargo audit`.
+[advisories]
+ignore = [
+    # zbus: one message with an unknown header field can cut a program off from D-Bus.
+    # The crate is in Cargo.lock because Slint's window backend uses it on Linux desktops.
+    # No Windows build has it. Remove this line once Slint takes zbus 6.9 or newer.
+    "RUSTSEC-2026-0724",
+]

@@ -256,6 +256,8 @@ the author's own notes, which are not published. The command line's shared plumb
 and `cli_core`) is the [`vibeware-cli`](https://github.com/tedkj/vibeware-cli) library, the same for every VibeWare app. Not every app uses
 every part of it. `cargo audit` reports 0 vulnerabilities and a handful of "unmaintained" notices
 for crates the UI toolkit (Slint) pulls in.
+One advisory is set aside in `.cargo/audit.toml`: RUSTSEC-2026-0724 in `zbus`, a crate for
+Linux desktops that is not part of the Windows app.
 
 ### Building the installer
 
