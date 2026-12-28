@@ -49,7 +49,7 @@ server is in here to surprise a customer's network.
   on the stick itself is remembered without its
   drive letter, so it still works when the stick gets another letter on the next PC. It writes
   nothing to the PC's profile or registry. What stays on the PC: the firewall rules the servers
-  ask for, while they run (a rule left by a crash is offered for removal the next time VibeServe
+  ask for, while they run (a rule left behind, by a power cut for example, is offered for removal the next time VibeServe
   runs on that PC, so one left on a PC the stick never comes back to stays there), and what
   Windows records of every program run (Prefetch, recent-programs lists). The command line's
   `firewall allow` refuses a VibeServe.exe on a stick: a lasting rule for a path on a stick would
